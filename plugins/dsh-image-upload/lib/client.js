@@ -58,7 +58,8 @@ window.__ModuleLoader__.load({
 
 				scope.effect(() => commandUi.register({
 					name: "image",
-					description: "Upload image",
+					label: () => "Upload image",
+					description: () => "Attach images to this message",
 					available: (session) => sessions.subagentAddress(session.sessionId) === void 0,
 					ui: {
 						kind: "popupSelect",

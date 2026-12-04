@@ -156,7 +156,11 @@ export function canonicalUrl(raw) {
 }
 
 /** Cap + collapse repeated scrape blobs (e.g. Printables dumping the same paragraph 10×). */
-const MAX_SNIPPET_CHARS = 360;
+const MAX_SNIPPET_CHARS = 1400;
+const SEARCH_EVIDENCE_NOTE =
+  "Snippets are incomplete excerpts, not the page. " +
+  "State a number, ranking, or comparison only when that exact figure is written in a snippet. " +
+  "If it is missing or cut off, web_fetch that URL before answering. Do not fill the gap.";
 
 function normalizeSnippet(raw, maxLen = MAX_SNIPPET_CHARS) {
   let s = String(raw || "").replace(/\s+/g, " ").trim();
@@ -592,7 +596,7 @@ export class MultiSearchProvider {
       const hint = failures.length ? failures.join(", ") : "no providers available";
       throw new WebError(`All web search providers failed: ${hint}`, "WEB_PROVIDER_ERROR");
     }
-    return { sources, truncated: uniqueCount > maxResults };
+    return { content: SEARCH_EVIDENCE_NOTE, sources, truncated: false };
   }
 }
 

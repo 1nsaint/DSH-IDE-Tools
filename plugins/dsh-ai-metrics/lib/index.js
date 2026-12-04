@@ -2,6 +2,7 @@
  * Host half: same-origin proxies for metrics + plugins-data config store.
  * - /jetson-metrics-api/* → metrics upstream (optional)
  * - /jetson-switcher-api/* → model switcher (clear-cache, health)
+ * - /jetson-strata-api/* → Strata handoff proxy (enriched /health for running-status)
  * - /ollama-metrics-api/* → Ollama (browser cannot hit :11434 directly — CORS)
  * - auto-sync switcher /v1/models + Ollama /api/tags → matching llm-pi-ai providers
  *
@@ -21,6 +22,7 @@ const name = "dsh-ai-metrics";
 const inject = ["webServer", "connection", "settings"];
 const PROXY_PREFIX = "/jetson-metrics-api";
 const SWITCHER_PROXY_PREFIX = "/jetson-switcher-api";
+const STRATA_PROXY_PREFIX = "/jetson-strata-api";
 const OLLAMA_PROXY_PREFIX = "/ollama-metrics-api";
 const RPC_CHANNEL = "/ai-metrics-config";
 /** Periodic catalog sync; set DSH_JETSON_MODEL_SYNC_MS=0 to disable. Default 60s. */
@@ -30,6 +32,7 @@ const DEFAULT_SYNC_MS = 60_000;
 const liveUpstreams = {
 	metrics: "",
 	switcher: "",
+	strata: "",
 	ollama: "",
 };
 
@@ -86,6 +89,7 @@ function normalizeUserConfig(raw) {
 		colors: o.colors && typeof o.colors === "object" ? o.colors : {},
 		metricsUpstream: trimUrl(o.metricsUpstream),
 		switcherUpstream: trimUrl(o.switcherUpstream),
+		strataUpstream: trimUrl(o.strataUpstream),
 		ollamaUpstream: trimUrl(o.ollamaUpstream),
 	};
 }
@@ -113,6 +117,7 @@ async function saveStore(cfg) {
 function applyLiveUpstreams(cfg) {
 	liveUpstreams.metrics = trimUrl(cfg?.metricsUpstream) || envUpstream("JETSON_METRICS_URL");
 	liveUpstreams.switcher = trimUrl(cfg?.switcherUpstream) || envUpstream("JETSON_SWITCHER_URL");
+	liveUpstreams.strata = trimUrl(cfg?.strataUpstream) || envUpstream("JETSON_STRATA_URL");
 	liveUpstreams.ollama = trimUrl(cfg?.ollamaUpstream) || envUpstream("OLLAMA_BASE_URL");
 }
 
@@ -128,6 +133,7 @@ async function migrateAndLoadConfig() {
 
 	const envMetrics = envUpstream("JETSON_METRICS_URL");
 	const envSwitcher = envUpstream("JETSON_SWITCHER_URL");
+	const envStrata = envUpstream("JETSON_STRATA_URL");
 	const envOllama = envUpstream("OLLAMA_BASE_URL");
 
 	if (!cfg.metricsUpstream && envMetrics) {
@@ -136,6 +142,10 @@ async function migrateAndLoadConfig() {
 	}
 	if (!cfg.switcherUpstream && envSwitcher) {
 		cfg.switcherUpstream = envSwitcher;
+		changed = true;
+	}
+	if (!cfg.strataUpstream && envStrata) {
+		cfg.strataUpstream = envStrata;
 		changed = true;
 	}
 	if (!cfg.ollamaUpstream && envOllama) {
@@ -311,6 +321,21 @@ function apply(ctx) {
 				}),
 			}),
 		`${name}: jetson-switcher proxy`,
+	);
+
+	ctx.effect(
+		() =>
+			ctx.webServer.register({
+				kind: "prefix",
+				path: STRATA_PROXY_PREFIX,
+				handler: makePrefixProxy(ctx, {
+					prefix: STRATA_PROXY_PREFIX,
+					getBase: () => liveUpstreams.strata,
+					label: "strata",
+					timeoutMs: 8_000,
+				}),
+			}),
+		`${name}: jetson-strata proxy`,
 	);
 
 	ctx.effect(

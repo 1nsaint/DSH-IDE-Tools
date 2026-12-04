@@ -1,0 +1,19 @@
+{
+  "name": "dsh-lite-tools",
+  "version": "0.1.0",
+  "description": "Opt-in lazy tool schemas: index + expand_tool + invoke_tool. Full schemas stay off the model request until expanded.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT"
+}

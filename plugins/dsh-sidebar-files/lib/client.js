@@ -437,6 +437,21 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
   outline:1px dashed color-mix(in srgb,var(--dsw-alias-state-business-primary,#3d8bfd) 60%,transparent);
   outline-offset:-1px;
 }
+.dsh-sf-uploadBar{
+  display:flex;align-items:center;gap:6px;padding:4px 8px 6px;flex-wrap:wrap;
+  border-bottom:1px solid color-mix(in srgb,var(--dsw-alias-border-l2,#444) 70%,transparent);
+}
+.dsh-sf-uploadBtn{
+  height:24px;padding:0 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2,#444);
+  background:var(--dsw-alias-bg-layer-2,#222);color:var(--dsw-alias-label-primary);font:inherit;font-size:11px;
+  cursor:pointer;flex:none;
+}
+.dsh-sf-uploadBtn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.06))}
+.dsh-sf-uploadBtn:disabled{opacity:.5;cursor:not-allowed}
+.dsh-sf-uploadHint{font-size:10px;color:var(--dsw-alias-label-tertiary);flex:1;min-width:0;line-height:1.3}
+.dsh-sf-rowUpload{font-size:12px;line-height:1;opacity:.85}
+.dsh-sf-rowUpload:hover{opacity:1;background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#3d8bfd) 16%,transparent)}
+
 [class*="_projectRow"].dsh-sf-dropHoverWs{
   outline:1px dashed var(--dsw-alias-state-business-primary,#3d8bfd);outline-offset:-2px;border-radius:6px;
 }
@@ -936,6 +951,34 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
 			return types.includes("text/plain");
 		}
 
+		function dragHasOsFiles(dt) {
+			if (!dt) return false;
+			if (dt.files && dt.files.length > 0) return true;
+			try {
+				return [...(dt.types || [])].includes("Files");
+			} catch {
+				return false;
+			}
+		}
+
+		function fileToBase64(file) {
+			return new Promise((resolve, reject) => {
+				const reader = new FileReader();
+				reader.onload = () => {
+					const s = String(reader.result || "");
+					const i = s.indexOf(",");
+					resolve(i >= 0 ? s.slice(i + 1) : s);
+				};
+				reader.onerror = () => reject(reader.error || new Error("read failed"));
+				reader.readAsDataURL(file);
+			});
+		}
+
+		function safeUploadName(fileName) {
+			const base = String(fileName || "").split(/[\\/]/).pop() || "upload.bin";
+			return isSafeEntryName(base) ? base : null;
+		}
+
 		function clearDropHoverHighlights() {
 			if (typeof document === "undefined") return;
 			for (const el of document.querySelectorAll(".dsh-sf-dropHoverRoot")) {
@@ -998,8 +1041,38 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
 			if (res?.warning) setWarn(res.warning);
 		}
 
+		function isMediaPath(path) {
+			if (typeof window.__dshIsMediaPath === "function") return window.__dshIsMediaPath(path);
+			const base = String(path || "").split(/[\\/]/).pop() || "";
+			const i = base.lastIndexOf(".");
+			const e = i >= 0 ? base.slice(i + 1).toLowerCase() : "";
+			return /^(pdf|png|jpe?g|gif|webp|svg|bmp|ico|tiff?|mp4|webm|ogg|ogv|mov|m4v|xlsx?|xlsm|csv|tsv|ods|docx|odt|pptx|glb|gltf|obj)$/.test(e);
+		}
+
+		function openInMediaTab(path) {
+			if (typeof path !== "string" || !path) return;
+			if (typeof window.__dshOpenMediaFile === "function") {
+				window.__dshOpenMediaFile(path);
+				notifyFilesChanged(path);
+				return;
+			}
+			window.dispatchEvent(new CustomEvent("dsh-open-media-file", { detail: { path } }));
+			notifyFilesChanged(path);
+			const tabs = document.querySelectorAll('[role="tab"]');
+			for (const tab of tabs) {
+				if ((tab.textContent || "").trim() === "Media") {
+					tab.click();
+					return;
+				}
+			}
+		}
+
 		function openInCodeTab(path) {
 			if (typeof path !== "string" || !path) return;
+			if (isMediaPath(path)) {
+				openInMediaTab(path);
+				return;
+			}
 			window.dispatchEvent(new CustomEvent("dsh-open-code-file", { detail: { path } }));
 			notifyFilesChanged(path);
 			const tabs = document.querySelectorAll('[role="tab"]');
@@ -1207,6 +1280,9 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
 			const [menuEntry, setMenuEntry] = React.useState(null);
 			const [menuAnchor, setMenuAnchor] = React.useState(null);
 			const [clipTick, setClipTick] = React.useState(0);
+			const [uploading, setUploading] = React.useState(false);
+			const uploadInputRef = React.useRef(null);
+			const uploadDestRef = React.useRef(root);
 
 			const closeRowMenu = React.useCallback(() => {
 				setMenuAt(null);
@@ -1553,6 +1629,82 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
 				}
 			};
 
+			const resolveUploadName = async (destDir, originalName) => {
+				for (let attempt = 0; attempt < 50; attempt++) {
+					const name = attempt === 0 ? originalName : nextCopyName(originalName, attempt);
+					const target = joinPath(destDir, name);
+					const res = await callRemote("file.stat", { path: target, root: destDir }).catch(() => null);
+					if (!res?.ok) return name;
+				}
+				throw new Error("could not find an available upload name");
+			};
+
+			const uploadOsFiles = async (destDir, fileList) => {
+				const files = [...(fileList || [])].filter((f) => f && typeof f.name === "string");
+				if (!destDir || !files.length) return;
+				closeRowMenu();
+				setUploading(true);
+				setCreateErr(null);
+				setCreateWarn(null);
+				const uploaded = [];
+				try {
+					for (const file of files) {
+						const safe = safeUploadName(file.name);
+						if (!safe) {
+							setCreateErr(`Invalid filename: ${file.name}`);
+							continue;
+						}
+						if (typeof file.size === "number" && file.size > 32 * 1024 * 1024) {
+							setCreateErr(`${safe} is too large (max 32 MB)`);
+							continue;
+						}
+						const name = await resolveUploadName(destDir, safe);
+						const base64 = await fileToBase64(file);
+						const path = joinPath(destDir, name);
+						const res = await callRemote("file.upload", { path, root: destDir, base64 });
+						if (!res?.ok) {
+							setCreateErr((res && (res.message || res.error)) || `upload failed: ${safe}`);
+							continue;
+						}
+						uploaded.push(path);
+					}
+					if (uploaded.length) {
+						setExpanded((ex) => ({ ...ex, [destDir]: true }));
+						loadPath(destDir, true);
+						notifyFilesChanged(uploaded[uploaded.length - 1], destDir);
+						const last = uploaded[uploaded.length - 1];
+						if (typeof window.__dshIsMediaPath === "function" && window.__dshIsMediaPath(last)) {
+							openInCodeTab(last); // routes media → Media tab
+						}
+					}
+				} catch (err) {
+					setCreateErr(err?.message || String(err));
+				} finally {
+					setUploading(false);
+				}
+			};
+
+			const pickUpload = (destDir) => {
+				uploadDestRef.current = destDir || root;
+				const input = uploadInputRef.current;
+				if (!input) return;
+				input.value = "";
+				input.click();
+			};
+
+			React.useEffect(() => {
+				const onOsUpload = (ev) => {
+					const destDir = ev?.detail?.destDir;
+					const files = ev?.detail?.files;
+					if (!destDir || !files?.length) return;
+					const prefix = root.endsWith("/") ? root : `${root}/`;
+					if (destDir !== root && !String(destDir).startsWith(prefix)) return;
+					uploadOsFiles(destDir, files);
+				};
+				window.addEventListener("dsh-sf-os-upload", onOsUpload);
+				return () => window.removeEventListener("dsh-sf-os-upload", onOsUpload);
+			}, [root]);
+
 			const resolvePasteName = async (destDir, originalName) => {
 				for (let attempt = 0; attempt < 50; attempt++) {
 					const name = attempt === 0 ? originalName : nextCopyName(originalName, attempt);
@@ -1650,9 +1802,17 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
 			};
 
 			const handleDrop = React.useCallback(async (ev, destDir, destRootArg) => {
-				const payload = readDragPayload(ev);
 				setDraggingPath(null);
-				if (!payload) return;
+				const osFiles = ev?.dataTransfer?.files;
+				if (osFiles && osFiles.length > 0 && !activeSidebarDrag?.path) {
+					await uploadOsFiles(destDir, osFiles);
+					return;
+				}
+				const payload = readDragPayload(ev);
+				if (!payload) {
+					if (osFiles && osFiles.length > 0) await uploadOsFiles(destDir, osFiles);
+					return;
+				}
 				const destRoot = destRootArg || root;
 				if (payload.path === destDir) return;
 				setCreateErr(null);
@@ -1797,6 +1957,28 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
 					}, "▶"));
 				}
 				if (opts && opts.showAdd && isDir) {
+					kids.push(React.createElement("span", {
+						key: "upload",
+						className: "dsh-sf-rowUpload",
+						role: "button",
+						tabIndex: 0,
+						title: "Upload files from PC",
+						"aria-label": "Upload into " + entry.name,
+						onClick: (ev) => {
+							ev.preventDefault();
+							ev.stopPropagation();
+							setPendingDelete(null);
+							pickUpload(entry.path);
+						},
+						onKeyDown: (ev) => {
+							if (ev.key === "Enter" || ev.key === " ") {
+								ev.preventDefault();
+								ev.stopPropagation();
+								setPendingDelete(null);
+								pickUpload(entry.path);
+							}
+						},
+					}, "↑"));
 					kids.push(React.createElement("span", {
 						key: "add",
 						className: "dsh-sf-rowAdd",
@@ -2015,9 +2197,12 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
 							clearDropHoverHighlights();
 						},
 						onDragOver: !isDir ? undefined : (ev) => {
+							const osFiles = dragHasOsFiles(ev.dataTransfer);
+							const side = dragHasSidebarFile(ev.dataTransfer);
+							if (!osFiles && !side) return;
 							ev.preventDefault();
 							ev.stopPropagation();
-							ev.dataTransfer.dropEffect = (ev.ctrlKey || ev.metaKey || ev.altKey) ? "copy" : "move";
+							ev.dataTransfer.dropEffect = osFiles ? "copy" : ((ev.ctrlKey || ev.metaKey || ev.altKey) ? "copy" : "move");
 							if (dragOverPath !== e.path) setDragOverPath(e.path);
 						},
 						onDragLeave: !isDir ? undefined : (ev) => {
@@ -2099,6 +2284,29 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
 			}
 
 			return React.createElement(React.Fragment, null,
+				React.createElement("div", { className: "dsh-sf-uploadBar" },
+					React.createElement("button", {
+						type: "button",
+						className: "dsh-sf-uploadBtn",
+						disabled: uploading,
+						title: "Upload files from your PC into this workspace",
+						onClick: () => pickUpload(root),
+					}, uploading ? "Uploading…" : "Upload"),
+					React.createElement("span", { className: "dsh-sf-uploadHint" },
+						"or drop files onto a folder"),
+					React.createElement("input", {
+						ref: uploadInputRef,
+						type: "file",
+						multiple: true,
+						style: { display: "none" },
+						onChange: (ev) => {
+							const files = ev.target.files;
+							const dest = uploadDestRef.current || root;
+							if (files && files.length) uploadOsFiles(dest, files);
+							ev.target.value = "";
+						},
+					}),
+				),
 				createErr && React.createElement("div", { className: "dsh-sf-status err" }, createErr),
 				createWarn && React.createElement("div", { className: "dsh-sf-status warn" }, createWarn),
 				body,
@@ -2115,6 +2323,7 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
 							onPointerDown: (ev) => ev.stopPropagation(),
 						},
 							menuItem("Copy", () => copyEntry(menuEntry)),
+							isDir ? menuItem("Upload from PC…", () => { closeRowMenu(); pickUpload(menuEntry.path); }, null, uploading) : null,
 							isDir ? menuItem("Paste", () => pasteInto(menuEntry.path), null, !clip) : null,
 							!isDir ? menuItem("Download", () => { downloadEntry(menuEntry); }) : null,
 							menuItem("Rename", () => { closeRowMenu(); beginRename(menuEntry); }),
@@ -2152,9 +2361,12 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
 		 * specific folder row) moves the item into the root of this workspace's tree. */
 		function wireTreeRootDrop(host) {
 			host.addEventListener("dragover", (ev) => {
-				if (!ev.dataTransfer || !dragHasSidebarFile(ev.dataTransfer)) return;
+				if (!ev.dataTransfer) return;
+				const os = dragHasOsFiles(ev.dataTransfer);
+				const side = dragHasSidebarFile(ev.dataTransfer);
+				if (!os && !side) return;
 				ev.preventDefault();
-				ev.dataTransfer.dropEffect = "move";
+				ev.dataTransfer.dropEffect = os ? "copy" : "move";
 				host.classList.add("dsh-sf-dropHoverRoot");
 			});
 			host.addEventListener("dragleave", (ev) => {
@@ -2167,8 +2379,22 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
 				const destDir = host.dataset.dshSfRoot;
 				if (!destDir) return;
 				ev.preventDefault();
+				const osFiles = ev.dataTransfer?.files;
+				if (osFiles && osFiles.length > 0 && !activeSidebarDrag?.path) {
+					window.dispatchEvent(new CustomEvent("dsh-sf-os-upload", {
+						detail: { destDir, files: [...osFiles] },
+					}));
+					return;
+				}
 				const payload = readDragPayload(ev);
-				if (!payload || payload.path === destDir) return;
+				if (!payload || payload.path === destDir) {
+					if (osFiles && osFiles.length > 0) {
+						window.dispatchEvent(new CustomEvent("dsh-sf-os-upload", {
+							detail: { destDir, files: [...osFiles] },
+						}));
+					}
+					return;
+				}
 				try {
 					const res = await performMove({
 						path: payload.path,
@@ -2246,9 +2472,12 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
 			row.dataset.dshSfDropWired = "1";
 			row.addEventListener("dragover", (ev) => {
 				if (getView() !== "files") return;
-				if (!ev.dataTransfer || !dragHasSidebarFile(ev.dataTransfer)) return;
+				if (!ev.dataTransfer) return;
+				const os = dragHasOsFiles(ev.dataTransfer);
+				const side = dragHasSidebarFile(ev.dataTransfer);
+				if (!os && !side) return;
 				ev.preventDefault();
-				ev.dataTransfer.dropEffect = "move";
+				ev.dataTransfer.dropEffect = os ? "copy" : "move";
 				row.classList.add("dsh-sf-dropHoverWs");
 			});
 			row.addEventListener("dragleave", (ev) => {
@@ -2262,6 +2491,13 @@ html[data-dsh-sf-view="files"] [class*="_groupSection"][data-dsh-sf-ungrouped="1
 				const destDir = row.dataset.dshSfCwd;
 				if (!destDir) return;
 				ev.preventDefault();
+				const osFiles = ev.dataTransfer?.files;
+				if (osFiles && osFiles.length > 0 && !activeSidebarDrag?.path) {
+					window.dispatchEvent(new CustomEvent("dsh-sf-os-upload", {
+						detail: { destDir, files: [...osFiles] },
+					}));
+					return;
+				}
 				ev.stopPropagation();
 				const payload = readDragPayload(ev);
 				if (!payload || payload.path === destDir) return;

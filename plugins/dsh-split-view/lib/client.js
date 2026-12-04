@@ -433,8 +433,9 @@ window.__ModuleLoader__.load({
   display:flex!important;
   gap:8px!important;
 }
-[class*="_root"][data-dsh-split="1"] .uV2eYG_dock [class*="bOPqQW_root"]:not([data-dsh-always-stats]),
-[class*="_root"][data-dsh-split="1"] .uV2eYG_dock [class*="OPqQW_root"]:not([data-dsh-always-stats]),
+[class*="_root"][data-dsh-split="1"] .uV2eYG_dock:has([data-dsh-always-stats]) [data-composer-stat],
+[class*="_root"][data-dsh-split="1"] .uV2eYG_dock:has([data-dsh-always-stats]) [class*="bOPqQW_anchor"],
+[class*="_root"][data-dsh-split="1"] .uV2eYG_dock:has([data-dsh-always-stats]) [class*="OPqQW_anchor"],
 [class*="_root"][data-dsh-split="1"] .uV2eYG_dock > [class*="JObwrW_root"],
 [class*="_root"][data-dsh-split="1"] .uV2eYG_dock > [class*="ObwrW_root"]{
   display:none!important;
@@ -541,6 +542,19 @@ window.__ModuleLoader__.load({
   grid-row:2;
   align-self:stretch;
   min-width:0;
+}
+/* Right tabs sit in our own layer. They must not be children of the stock header —
+   React owns that node, and extra children crash conversation.session.header. */
+.dsplit_rightTabsAnchor.dsplit_rightTabsFloat{
+  position:fixed;
+  display:flex;
+  align-items:flex-end;
+  min-width:0;
+  overflow:hidden;
+  padding:0;
+  pointer-events:auto;
+  z-index:30;
+  box-sizing:border-box;
 }
 [class*="_root"][data-dsh-split="1"] [class*="_header"]:not([class*="_headerHidden"]):not([class*="hSW_header"]) .dsplit_rightTabsAnchor{
   grid-column:3;
@@ -881,6 +895,44 @@ window.__ModuleLoader__.load({
 			}
 		}
 
+		function ownsHeader(header) {
+			return header instanceof HTMLElement && (
+				header.hasAttribute("data-dsh-hero-header-host")
+				|| header.classList.contains("dsh-hero-header")
+			);
+		}
+
+		/** Right-pane tabs live outside the React header so a re-render cannot drop the tab row. */
+		function placeFloatingTabs(header) {
+			let anchor = document.getElementById("dsh-split-tabs-anchor");
+			if (!anchor) {
+				anchor = document.createElement("div");
+				anchor.id = "dsh-split-tabs-anchor";
+				anchor.className = "dsplit_rightTabsAnchor dsplit_rightTabsFloat";
+				document.body.appendChild(anchor);
+			}
+			if (!(header instanceof HTMLElement)) {
+				anchor.hidden = true;
+				return null;
+			}
+			const rect = header.getBoundingClientRect();
+			const root = header.closest("[data-dsh-split]") || header.parentElement;
+			let left = "50%";
+			try {
+				const raw = root && getComputedStyle(root).getPropertyValue("--dsh-split-left").trim();
+				if (raw) left = raw;
+			} catch {
+				/* keep default */
+			}
+			const gap = 11;
+			anchor.hidden = false;
+			anchor.style.top = `${Math.max(0, rect.bottom - 36)}px`;
+			anchor.style.left = `calc(${rect.left}px + ${left} + ${gap}px)`;
+			anchor.style.width = `calc(${rect.width}px - ${left} - ${gap}px)`;
+			anchor.style.height = "36px";
+			return anchor;
+		}
+
 		function placeAfter(parent, node, after) {
 			if (!parent || !node) return;
 			if (after && after.parentNode === parent) {
@@ -966,9 +1018,12 @@ window.__ModuleLoader__.load({
 				}
 			}
 
-			// No usable header (or still empty stock shell) — tabs stay in the right pane body.
-			if (!header) {
-				root.querySelectorAll(".dsplit_rightTabsAnchor, .dsplit_headerGap").forEach((el) => el.remove());
+			// Stock session headers are React-owned. Extra children there crash
+			// conversation.session.header and the tab row stays gone until reload.
+			if (!header || !ownsHeader(header)) {
+				header?.querySelectorAll(":scope > .dsplit_rightTabsAnchor, :scope > .dsplit_headerGap").forEach((el) => el.remove());
+				const tabsAnchor = header ? placeFloatingTabs(header) : null;
+				if (!header) document.getElementById("dsh-split-tabs-anchor")?.remove();
 				return {
 					root,
 					scrollBody,
@@ -976,9 +1031,9 @@ window.__ModuleLoader__.load({
 					mountParent,
 					divider,
 					rightHost,
-					tabsAnchor: null,
+					tabsAnchor,
 					headerGap: null,
-					header: null,
+					header,
 					hero,
 				};
 			}
@@ -996,8 +1051,7 @@ window.__ModuleLoader__.load({
 				tabsAnchor.className = "dsplit_rightTabsAnchor";
 			}
 
-			// Order: titleRow (existing), tabs (existing), gap, right tabs
-			const stockTabs = header.querySelector('[class*="_tabs"]');
+			const stockTabs = header.querySelector("[data-dsh-hero-tabs]");
 			if (headerGap.parentElement !== header) {
 				if (stockTabs && stockTabs.parentNode === header) {
 					placeAfter(header, headerGap, stockTabs);
@@ -1015,6 +1069,7 @@ window.__ModuleLoader__.load({
 		}
 
 		function clearHosts(root) {
+			document.getElementById("dsh-split-tabs-anchor")?.remove();
 			root?.querySelectorAll(".dsplit_dividerHost, .dsplit_rightHost, .dsplit_rightTabsAnchor, .dsplit_headerGap").forEach((el) => el.remove());
 			root?.style.removeProperty("--dsh-split-left");
 			root?.style.removeProperty("--dsh-split-top");
@@ -1250,13 +1305,17 @@ window.__ModuleLoader__.load({
 					debounceTimer = window.setTimeout(() => syncHosts(false), 80);
 				});
 				obs.observe(root, { childList: true, subtree: false });
-				// Also watch direct header for tab-anchor loss (header is row 1 child).
+				// Stock headers are React-owned. Watching them re-inserts nodes and
+				// crashes conversation.session.header. Only our hero header is safe.
 				const header = findSessionHeader(root);
-				if (header) obs.observe(header, { childList: true, subtree: false });
+				if (ownsHeader(header)) obs.observe(header, { childList: true, subtree: false });
+				const onReflow = () => syncHosts(false);
+				window.addEventListener("resize", onReflow);
 
 				return () => {
 					cancelled = true;
 					window.clearTimeout(debounceTimer);
+					window.removeEventListener("resize", onReflow);
 					obs.disconnect();
 					const r = sessionRoot();
 					if (r?.hasAttribute("data-dsh-split")) {
@@ -1787,6 +1846,18 @@ window.__ModuleLoader__.load({
 					splitStore.set({ enabled: false });
 				};
 			}, `${PLUGIN}: chrome host root`);
+
+			window.__dshOpenSplit = (label) => {
+				if (!isSplitDesktop()) return false;
+				const rightLabel = label && label !== "Chat" && label !== "Trajectory" ? label : "Browser";
+				splitStore.set({ enabled: true, rightLabel });
+				saveState({
+					enabled: true,
+					ratio: splitStore.ratio,
+					rightLabel,
+				});
+				return true;
+			};
 		}
 
 		return { apply, inject };

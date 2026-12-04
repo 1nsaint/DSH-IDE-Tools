@@ -1024,6 +1024,8 @@ html[data-dsh-code-empty="1"] .dsh-sf-headerToggle:not([aria-pressed="true"])::a
 					if (!btn) return;
 					const title = btn.getAttribute?.("title");
 					if (typeof title !== "string" || !looksLikePath(title)) return;
+					// Media/docs open in dsh-doc-media instead of Code.
+					if (typeof window.__dshIsMediaPath === "function" && window.__dshIsMediaPath(title)) return;
 					event.preventDefault();
 					event.stopImmediatePropagation();
 					openFileInWorkbench(title);

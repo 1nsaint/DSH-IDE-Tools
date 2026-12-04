@@ -1,0 +1,46 @@
+{
+  "name": "dsh-doc-media",
+  "version": "0.1.0",
+  "description": "Media tab + agent tools: PDF/Office extract, OCR, and viewers for images/video/3D.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "dsh-ide-shared": "file:../dsh-ide-shared",
+    "jszip": "^3.10.1",
+    "mammoth": "^1.9.0",
+    "pdfjs-dist": "^4.10.38",
+    "tesseract.js": "^6.0.1",
+    "wasm-feature-detect": "1.8.0",
+    "xlsx": "^0.18.5"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "react": "^18.2.0"
+  },
+  "overrides": {
+    "wasm-feature-detect": "1.8.0"
+  },
+  "license": "MIT"
+}

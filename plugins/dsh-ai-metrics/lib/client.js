@@ -188,6 +188,7 @@ window.__ModuleLoader__.load({
 				colors: resolveColors({ colors: raw.colors }),
 				metricsUpstream: typeof raw.metricsUpstream === "string" ? raw.metricsUpstream : "",
 				switcherUpstream: typeof raw.switcherUpstream === "string" ? raw.switcherUpstream : "",
+				strataUpstream: typeof raw.strataUpstream === "string" ? raw.strataUpstream : "",
 				ollamaUpstream: typeof raw.ollamaUpstream === "string" ? raw.ollamaUpstream : "",
 			};
 		}
@@ -648,7 +649,130 @@ window.__ModuleLoader__.load({
 		}
 
 		const SWITCHER_HEALTH = "/jetson-switcher-api/health";
+		const STRATA_HEALTH = "/jetson-strata-api/health";
 		const SWITCHER_CLEAR = "/jetson-switcher-api/clear-cache";
+
+		/**
+		 * While llama is swapping GGUFs or Strata is claiming/starting/prefilling,
+		 * stock RunningStatus still says "Deep diving". Re-label [data-chat-running]
+		 * from switcher + Strata /health until those clear.
+		 */
+		function startModelLoadStatusOverlay() {
+			const IDLE_MS = 4_000;
+			const ACTIVE_MS = 700;
+			const DEEP_DIVING_RE = /deep\s*diving/i;
+			let overlayLabel = null;
+			let timer = null;
+			let disposed = false;
+
+			function textTargets(root) {
+				const out = [];
+				const shimmer = root.querySelector('[class*="runningText"]');
+				if (shimmer) out.push(shimmer);
+				root.querySelectorAll("span").forEach((el) => {
+					if (el.children.length) return;
+					const t = el.textContent || "";
+					if (DEEP_DIVING_RE.test(t) || el.dataset.damLoadPatched === "1") out.push(el);
+				});
+				return out;
+			}
+
+			function applyPatch() {
+				document.querySelectorAll("[data-chat-running]").forEach((root) => {
+					for (const el of textTargets(root)) {
+						if (overlayLabel) {
+							if (el.dataset.damLoadPatched !== "1") {
+								el.dataset.damOrigText = el.textContent || "";
+								el.dataset.damLoadPatched = "1";
+							}
+							if (el.textContent !== overlayLabel) el.textContent = overlayLabel;
+						} else if (el.dataset.damLoadPatched === "1") {
+							const orig = el.dataset.damOrigText;
+							delete el.dataset.damLoadPatched;
+							delete el.dataset.damOrigText;
+							if (orig != null && !DEEP_DIVING_RE.test(el.textContent || "")) {
+								el.textContent = orig;
+							}
+						}
+					}
+				});
+			}
+
+			async function fetchJson(url) {
+				try {
+					const res = await fetch(url, { cache: "no-store" });
+					if (!res.ok) return null;
+					return await res.json();
+				} catch {
+					return null;
+				}
+			}
+
+			function labelFromSwitcher(h) {
+				if (!h?.loading) return null;
+				return typeof h.loading_model === "string" && h.loading_model
+					? `Loading ${h.loading_model} into RAM…`
+					: "Loading model into RAM…";
+			}
+
+			function labelFromStrata(h) {
+				if (!h || typeof h !== "object") return null;
+				if (typeof h.ui_label === "string" && h.ui_label.trim()) return h.ui_label.trim();
+				if (h.loading && typeof h.phase_detail === "string" && h.phase_detail.trim()) {
+					return h.phase_detail.trim();
+				}
+				if (h.phase === "claiming") return "Switching GPU to Strata…";
+				if (h.phase === "starting") return "Loading Strata experts into RAM…";
+				if (h.busy || h.phase === "busy") {
+					const ep = typeof h.engine_phase === "string" ? h.engine_phase : "Strata working";
+					const tok = h.prompt_tokens != null ? ` · ${h.prompt_tokens} tok` : "";
+					const elapsed = h.elapsed_s != null ? ` · ${Math.round(Number(h.elapsed_s))}s` : "";
+					return `${ep}${tok}${elapsed}…`;
+				}
+				return null;
+			}
+
+			async function poll() {
+				if (disposed) return;
+				const chatRunning = !!document.querySelector("[data-chat-running]");
+				if (!chatRunning && !overlayLabel) {
+					schedule(IDLE_MS);
+					return;
+				}
+				const [sw, st] = await Promise.all([
+					fetchJson(SWITCHER_HEALTH),
+					fetchJson(STRATA_HEALTH),
+				]);
+				// Prefer llama GGUF load; otherwise Strata claim/start/prefill detail.
+				overlayLabel = labelFromSwitcher(sw) || labelFromStrata(st);
+				applyPatch();
+				schedule(chatRunning || overlayLabel ? ACTIVE_MS : IDLE_MS);
+			}
+
+			function schedule(ms) {
+				if (timer) window.clearTimeout(timer);
+				timer = window.setTimeout(() => { void poll(); }, ms);
+			}
+
+			const observer = new MutationObserver(() => {
+				if (overlayLabel) applyPatch();
+			});
+			try {
+				observer.observe(document.documentElement, {
+					childList: true,
+					subtree: true,
+					characterData: true,
+				});
+			} catch {
+				/* ignore */
+			}
+			schedule(800);
+			return () => {
+				disposed = true;
+				if (timer) window.clearTimeout(timer);
+				observer.disconnect();
+			};
+		}
 
 		function MetricsWidget({ wide }) {
 			const rootRef = React.useRef(null);
@@ -663,6 +787,7 @@ window.__ModuleLoader__.load({
 			const [tipPos, setTipPos] = React.useState({ left: 0, bottom: 8, maxHeight: 320 });
 			const tipPortalRef = React.useRef(null);
 			const [switcher, setSwitcher] = React.useState(null);
+			const [strata, setStrata] = React.useState(null);
 			const [clearState, setClearState] = React.useState("idle"); // idle | working | ok | err
 			const [clearMsg, setClearMsg] = React.useState("");
 
@@ -716,7 +841,7 @@ window.__ModuleLoader__.load({
 						maxHeight: Math.max(96, window.innerHeight - gap * 2),
 					}));
 				}
-			}, [tipOpen, placeTip, snap, loading, error, switcher, clearState, clearMsg]);
+			}, [tipOpen, placeTip, snap, loading, error, switcher, strata, clearState, clearMsg]);
 
 			React.useEffect(() => {
 				if (!tipOpen) return undefined;
@@ -757,6 +882,16 @@ window.__ModuleLoader__.load({
 				}
 			}, []);
 
+			const refreshStrata = React.useCallback(async () => {
+				try {
+					const res = await fetch(STRATA_HEALTH, { cache: "no-store" });
+					if (!res.ok) throw new Error(`health ${res.status}`);
+					setStrata(await res.json());
+				} catch {
+					setStrata(null);
+				}
+			}, []);
+
 			const refresh = React.useCallback(async () => {
 				if (cfg.adapter === "off") {
 					setSnap(null);
@@ -777,7 +912,8 @@ window.__ModuleLoader__.load({
 					setLoading(false);
 				}
 				void refreshSwitcher();
-			}, [cfg, refreshSwitcher]);
+				void refreshStrata();
+			}, [cfg, refreshSwitcher, refreshStrata]);
 
 			const clearCache = React.useCallback(async (ev) => {
 				ev?.preventDefault?.();
@@ -866,10 +1002,57 @@ window.__ModuleLoader__.load({
 						React.createElement("span", null, `${switcher.cache_ram_mib} MiB`),
 					));
 				}
-				if (switcher?.current_model) {
+				if (switcher?.loading) {
+					swRows.push(React.createElement("div", { key: "loading", className: "dam_tipRow" },
+						React.createElement("span", null, "status"),
+						React.createElement("span", null,
+							switcher.loading_model
+								? `Loading ${switcher.loading_model} into RAM…`
+								: "Loading model into RAM…"),
+					));
+				} else if (switcher?.current_model) {
 					swRows.push(React.createElement("div", { key: "model", className: "dam_tipRow" },
 						React.createElement("span", null, "model"),
 						React.createElement("span", null, String(switcher.current_model)),
+					));
+				}
+				const stRows = [];
+				if (strata?.claimed) {
+					stRows.push(React.createElement("div", { key: "claimed", className: "dam_tipRow" },
+						React.createElement("span", null, "engine"),
+						React.createElement("span", null, String(strata.claimed)),
+					));
+				}
+				if (strata?.ui_label || strata?.loading || strata?.busy) {
+					stRows.push(React.createElement("div", { key: "st-status", className: "dam_tipRow" },
+						React.createElement("span", null, "strata"),
+						React.createElement("span", null,
+							strata.ui_label
+							|| strata.phase_detail
+							|| strata.engine_phase
+							|| strata.phase
+							|| "busy"),
+					));
+				} else if (strata?.model) {
+					stRows.push(React.createElement("div", { key: "st-model", className: "dam_tipRow" },
+						React.createElement("span", null, "strata"),
+						React.createElement("span", null, String(strata.model)),
+					));
+				}
+				if (strata?.expert_slots != null) {
+					stRows.push(React.createElement("div", { key: "experts", className: "dam_tipRow" },
+						React.createElement("span", null, "experts"),
+						React.createElement("span", null,
+							`${strata.expert_slots} slots`
+							+ (strata.expert_cache_mib != null ? ` · ${strata.expert_cache_mib} MiB` : "")),
+					));
+				}
+				if (strata?.last_hit_rate != null) {
+					stRows.push(React.createElement("div", { key: "hit", className: "dam_tipRow" },
+						React.createElement("span", null, "expert hit"),
+						React.createElement("span", null,
+							`${Math.round(Number(strata.last_hit_rate) * 100)}%`
+							+ (strata.last_file_mb != null ? ` · ${Math.round(Number(strata.last_file_mb))} MiB disk` : "")),
 					));
 				}
 				const clearLabel = clearState === "working" ? "Clearing…"
@@ -888,6 +1071,7 @@ window.__ModuleLoader__.load({
 					)),
 					...loadRows,
 					...swRows,
+					...stRows,
 					React.createElement("button", {
 						key: "clear",
 						type: "button",
@@ -1073,6 +1257,12 @@ window.__ModuleLoader__.load({
 					onChange: (e) => set({ switcherUpstream: e.target.value }),
 					placeholder: "http://HOST:8100",
 				}),
+				React.createElement("label", null, "Strata upstream (handoff proxy — running-status + expert cache tip)"),
+				React.createElement("input", {
+					value: cfg.strataUpstream || "",
+					onChange: (e) => set({ strataUpstream: e.target.value }),
+					placeholder: "http://HOST:8090",
+				}),
 				React.createElement("label", null, "Ollama upstream (model sync + /api/ps metrics)"),
 				React.createElement("input", {
 					value: cfg.ollamaUpstream || "",
@@ -1180,6 +1370,11 @@ window.__ModuleLoader__.load({
 			if (connection) {
 				syncConfigWithServer(connection).catch(console.warn);
 			}
+
+			ctx.effect(() => {
+				const stop = startModelLoadStatusOverlay();
+				return () => { try { stop(); } catch {} };
+			}, `${PLUGIN}: load-status`);
 
 			ctx.effect(() => ctx.slots.inject("sidebar.footer.action", () => ctx.slots.register({
 				name: "sidebar.footer.action",

@@ -11,7 +11,7 @@ import { statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { registerRpcChannel } from "dsh-ide-shared/register-rpc-channel.js";
 import { CHROME_UA, isCloudflareChallenge, cloudflareErrorMessage, cloudflareDone } from "./cf.js";
-import { loadConfig, saveConfig } from "./config.js";
+import { companionCdpHttp, loadConfig, saveConfig } from "./config.js";
 import { remoteBrowser, testCdpHttp } from "./cdp.js";
 import {
 	assertNotLooping,
@@ -20,6 +20,7 @@ import {
 	recordPageText,
 	detectDeadEndPage,
 	rememberSnapshot,
+	selectorForAction,
 	formatCompactSnapshot,
 	getActivity,
 	enrichInteractionError,
@@ -100,7 +101,7 @@ function wakeClaimWaiters() {
  * @param {object} cmd
  * @param {number} [timeoutMs]
  */
-function enqueueAgentCommand(cmd, timeoutMs = 45_000) {
+function enqueueAgentCommand(cmd, timeoutMs = 60_000) {
 	const id = `cmd_${randomUUID()}`;
 	return new Promise((resolve, reject) => {
 		const entry = {
@@ -628,6 +629,7 @@ const INJECT_JS = `
             return { el, score: inView * 10 + (isContentLink ? 5 : 0) + (inMain ? 8 : 0) - i * 0.001 };
           });
           scored.sort((a, b) => b.score - a.score);
+          document.querySelectorAll("[data-dsh-ref]").forEach((node) => node.removeAttribute("data-dsh-ref"));
           let idx = 0;
           const seenHref = new Set();
           for (const { el } of scored.slice(0, 80)) {
@@ -637,8 +639,11 @@ const INJECT_JS = `
             if (href && seenHref.has(href) && (tag === "a" || el.getAttribute("role") === "link")) continue;
             if (href) seenHref.add(href);
             const sel = el.id ? "#" + el.id : cssPath(el);
+            const ref = "e" + idx;
+            try { el.setAttribute("data-dsh-ref", ref); } catch {}
+            idx += 1;
             items.push({
-              ref: "e" + (idx++),
+              ref,
               tag,
               id: el.id || null,
               selector: sel,
@@ -654,9 +659,31 @@ const INJECT_JS = `
           return;
         }
 
+        function findActionEl(raw) {
+          const s = String(raw || "").trim();
+          if (!s) return null;
+          if (/^e\\d+$/i.test(s)) {
+            const byRef = document.querySelector('[data-dsh-ref="' + s + '"]');
+            if (byRef) return byRef;
+          }
+          try {
+            const css = document.querySelector(s);
+            if (css) return css;
+          } catch {}
+          const needle = s.replace(/^text\\s*=\\s*/i, "").trim().toLowerCase();
+          if (needle.length < 2) return null;
+          const nodes = document.querySelectorAll('a, button, [role="button"], [role="link"], input, summary, h1, h2, h3, label');
+          for (const node of nodes) {
+            const label = (node.innerText || node.getAttribute("aria-label") || node.getAttribute("title") || "").replace(/\\s+/g, " ").trim().toLowerCase();
+            if (!label) continue;
+            if (label === needle || label.includes(needle)) return node;
+          }
+          return null;
+        }
+
         if (action === "click") {
           if (!selector) throw new Error("selector required");
-          const el = document.querySelector(selector);
+          const el = findActionEl(selector);
           if (!el) throw new Error("element not found: " + selector);
           el.scrollIntoView({ behavior: "instant", block: "center" });
           el.focus?.();
@@ -667,7 +694,7 @@ const INJECT_JS = `
 
         if (action === "fill") {
           if (!selector) throw new Error("selector required");
-          const el = document.querySelector(selector);
+          const el = findActionEl(selector);
           if (!el) throw new Error("element not found: " + selector);
           el.scrollIntoView({ behavior: "instant", block: "center" });
           el.focus?.();
@@ -689,7 +716,7 @@ const INJECT_JS = `
         if (action === "text") {
           let text = "";
           if (selector) {
-            const el = document.querySelector(selector);
+            const el = findActionEl(selector);
             if (!el) throw new Error("element not found: " + selector);
             text = (el.innerText || el.textContent || "").trim();
           } else {
@@ -1245,6 +1272,27 @@ async function ensureRemote() {
 	}
 	await remoteBrowser.ensure(cfg.cdpHttp);
 	return cfg;
+}
+
+/**
+ * Agent tools that only exist on CDP. The companion pauses Chrome when idle;
+ * connecting to its gate unpauses it. Switch the saved engine so the next
+ * call does not bounce off the built-in gate.
+ */
+async function wakeRemoteForAgent() {
+	const cfg = await loadConfig();
+	const base = cfg.cdpHttp || companionCdpHttp();
+	try {
+		await testCdpHttp(base);
+	} catch (err) {
+		const why = err instanceof Error ? err.message : String(err);
+		throw new Error(
+			`Remote Chromium did not wake at ${base} (${why}). A connection to the idle gate unpauses Chrome.`,
+		);
+	}
+	const next = await saveConfig({ engine: "remote", cdpHttp: base });
+	await remoteBrowser.ensure(next.cdpHttp);
+	return next;
 }
 
 async function isRemoteEngine() {
@@ -1895,6 +1943,10 @@ async function runBrowserAction(_scope, action, params = {}) {
 	assertNotLooping(action, params);
 	try {
 		let res;
+		const needsRemote = action === "console" || action === "network" || action === "evaluate";
+		if (needsRemote && !(await isRemoteEngine())) {
+			await wakeRemoteForAgent();
+		}
 		if (await isRemoteEngine()) {
 			await ensureRemote();
 			if (action === "snapshot") res = await remoteBrowser.snapshot();
@@ -1910,13 +1962,16 @@ async function runBrowserAction(_scope, action, params = {}) {
 			if (action === "console" || action === "network" || action === "evaluate") {
 				throw new Error(`${action} requires Settings → Browser → Remote Chromium`);
 			}
+			const selector = (action === "click" || action === "fill" || action === "text")
+				? selectorForAction(params.selector)
+				: params.selector;
 			res = await enqueueAgentCommand({
 				kind: "action",
 				action,
-				selector: params.selector,
+				selector,
 				value: params.value,
-				timeoutMs: params.timeoutMs,
-			}, action === "screenshot" ? 60_000 : 45_000);
+				timeoutMs: params.timeoutMs ?? (action === "screenshot" ? 45_000 : 40_000),
+			}, action === "screenshot" ? 70_000 : 60_000);
 			if (res && res.ok === false) {
 				throw new Error(res.error || `${action} failed`);
 			}
@@ -2316,7 +2371,7 @@ function registerTools(scope) {
 	register({
 		name: "browser_evaluate",
 		description:
-			"Run a JavaScript expression in the page (like DevTools console eval). Use sparingly for debugging. Requires Remote Chromium engine.",
+			"Run a JavaScript expression in the page (like DevTools console eval). Use sparingly for debugging. Wakes Remote Chromium if it was paused.",
 		parameters: {
 			script: {
 				type: "string",

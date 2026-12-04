@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-list-filter",
-  "version": "0.1.2",
-  "description": "Settings \u2192 Plugins \u2192 Plugin list: origin filter and short descriptions from package.json.",
+  "version": "0.1.4",
+  "description": "Settings \u2192 Plugins list filter + Settings \u2192 IDE Tools suite update from GitHub.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -19,7 +19,8 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-connection",
-        "@deepseek-ai/dsh-client-runtime"
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-slots"
       ]
     },
     "bundle": {
@@ -27,7 +28,9 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.1"
+    "@deepseek-ai/cordis": "^4.0.1",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
   },
   "license": "MIT",
   "dependencies": {

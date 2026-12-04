@@ -1,0 +1,4 @@
+# Bundle patch for dsh-doc-media (installable via Add plugin / profile.bundles).
+- insert:
+    - id: dsh-doc-media
+      name: dsh-doc-media

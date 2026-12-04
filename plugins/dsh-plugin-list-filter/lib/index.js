@@ -2,18 +2,22 @@
  * dsh-plugin-list-filter — host half.
  *
  * Returns custom plugin ids and short descriptions for the Settings plugin list.
+ * Also: fire-and-forget suite reinstall via stock pluginManager (survives self-unload).
  */
-import { readdir, readFile } from "node:fs/promises";
+import { readFile, writeFile, mkdir, readdir } from "node:fs/promises";
 import path from "node:path";
 import { registerRpcChannel } from "dsh-ide-shared/register-rpc-channel.js";
 
 const name = "dsh-plugin-list-filter";
-const inject = ["connection", "webServer"];
+const inject = ["connection", "webServer", "pluginManager"];
 const RPC_CHANNEL = "/plugin-list-filter";
 const DSH_HOME = process.env.DSH_HOME || "/home/node/.dsh";
 const PLUGINS_DIR = path.join(DSH_HOME, "plugins");
 const PROFILE_PATCH = path.join(DSH_HOME, "profiles/web/cordis.patch.yml");
 const UPSTREAM_NM = "/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules";
+const SUITE_NAME = "dsh-ide-tools";
+const SUITE_SPEC = process.env.DSH_IDE_TOOLS_SPEC || "https://github.com/1nsaint/DSH-IDE-Tools";
+const STATUS_PATH = path.join(DSH_HOME, "plugins-data", "dsh-suite-update.json");
 
 function ok(value) {
 	return { ok: true, value };
@@ -30,9 +34,6 @@ function transportError(error) {
 	};
 }
 
-/**
- * @param {string} moduleName
- */
 function moduleShortName(moduleName) {
 	return String(moduleName || "")
 		.replace(/^@deepseek-ai\//, "")
@@ -41,9 +42,6 @@ function moduleShortName(moduleName) {
 		.replace(/^dsh-(?:host-|client-)?/, "");
 }
 
-/**
- * @param {string} file
- */
 async function idsFromPatch(file) {
 	/** @type {Set<string>} */
 	const ids = new Set();
@@ -65,9 +63,6 @@ async function idsFromPatch(file) {
 	return ids;
 }
 
-/**
- * @param {string} pkgPath
- */
 async function readPackageMeta(pkgPath) {
 	try {
 		const pkg = JSON.parse(await readFile(pkgPath, "utf8"));
@@ -79,11 +74,6 @@ async function readPackageMeta(pkgPath) {
 	}
 }
 
-/**
- * @param {Record<string, string>} map
- * @param {string} key
- * @param {string} description
- */
 function putDesc(map, key, description) {
 	const k = String(key || "").trim();
 	const d = String(description || "").trim();
@@ -91,11 +81,6 @@ function putDesc(map, key, description) {
 	map[k] = d;
 }
 
-/**
- * @param {Record<string, string>} map
- * @param {string} pkgName
- * @param {string} description
- */
 function indexPackageName(map, pkgName, description) {
 	if (!pkgName || !description) return;
 	putDesc(map, pkgName, description);
@@ -104,10 +89,6 @@ function indexPackageName(map, pkgName, description) {
 	putDesc(map, base, description);
 }
 
-/**
- * @param {string} root
- * @param {Record<string, string>} map
- */
 async function indexPackagesInDir(root, map) {
 	let ents;
 	try {
@@ -124,9 +105,6 @@ async function indexPackagesInDir(root, map) {
 	}
 }
 
-/**
- * @returns {Promise<string[]>}
- */
 async function collectCustomIds() {
 	/** @type {Set<string>} */
 	const ids = new Set();
@@ -142,9 +120,6 @@ async function collectCustomIds() {
 	return [...ids].sort((a, b) => a.localeCompare(b));
 }
 
-/**
- * @returns {Promise<Record<string, string>>}
- */
 async function collectDescriptions() {
 	/** @type {Record<string, string>} */
 	const map = {};
@@ -153,7 +128,6 @@ async function collectDescriptions() {
 	await indexPackagesInDir(path.join(UPSTREAM_NM, "@deepseek-ai"), map);
 	await indexPackagesInDir(UPSTREAM_NM, map);
 
-	// cordis.patch id aliases → folder descriptions (e.g. web-search-router → dsh-web-search-router)
 	try {
 		const text = await readFile(PROFILE_PATCH, "utf8");
 		const blocks = text.split(/^\s*-\s+id:/gm).slice(1);
@@ -170,33 +144,161 @@ async function collectDescriptions() {
 	return map;
 }
 
+async function writeStatus(payload) {
+	try {
+		await mkdir(path.dirname(STATUS_PATH), { recursive: true });
+		await writeFile(STATUS_PATH, `${JSON.stringify({ ...payload, t: Date.now() }, null, 2)}\n`, "utf8");
+	} catch (err) {
+		console.warn(`[${name}] status write failed:`, err instanceof Error ? err.message : err);
+	}
+}
+
+async function readStatus() {
+	try {
+		return JSON.parse(await readFile(STATUS_PATH, "utf8"));
+	} catch {
+		return null;
+	}
+}
+
+function managementMessage(result) {
+	if (!result) return "no response";
+	if (result.ok === false) {
+		return result.error?.message || result.error?.code || "failed";
+	}
+	const err = result.value?.error;
+	if (err?.code) return err.message || err.code;
+	return "";
+}
+
+/**
+ * @param {any} pluginManager
+ */
+async function detectInstallMode(pluginManager) {
+	if (!pluginManager?.listBundles) {
+		return {
+			mode: "unknown",
+			detail: "pluginManager unavailable",
+		};
+	}
+	try {
+		const bundles = await pluginManager.listBundles();
+		const suite = Array.isArray(bundles)
+			? bundles.find((b) => b?.name === SUITE_NAME)
+			: null;
+		if (!suite) {
+			return {
+				mode: "diy",
+				detail: "No dsh-ide-tools package — DIY link-mounted plugins. Pull/reload the plugins folder instead of Update.",
+			};
+		}
+		const source = String(suite.source || suite.installTarget?.spec || "");
+		if (/^(?:link|file):/i.test(source)) {
+			return {
+				mode: "diy",
+				source,
+				detail: `Suite is a local ${source.split(":")[0]}: mount. Edit/pull that folder instead of Update.`,
+			};
+		}
+		return {
+			mode: "suite",
+			source,
+			detail: `Installed from ${source || "GitHub / registry"}.`,
+			spec: SUITE_SPEC,
+		};
+	} catch (err) {
+		return {
+			mode: "unknown",
+			detail: err instanceof Error ? err.message : String(err),
+		};
+	}
+}
+
+/**
+ * Runs outside the plugin fiber so removeBundle can unload this package
+ * without cancelling the install half.
+ * @param {any} pluginManager
+ */
+function queueSuiteReinstall(pluginManager) {
+	const pm = pluginManager;
+	setImmediate(() => {
+		(async () => {
+			try {
+				await writeStatus({ phase: "removing", spec: SUITE_SPEC });
+				const removed = await pm.removeBundle(SUITE_NAME);
+				const removeErr = managementMessage(removed);
+				if (removeErr && removed?.ok === false) {
+					await writeStatus({ phase: "error", error: `Uninstall failed: ${removeErr}`, spec: SUITE_SPEC });
+					return;
+				}
+				await writeStatus({ phase: "installing", spec: SUITE_SPEC, removeNote: removeErr || null });
+				const installed = await pm.installBundle(SUITE_SPEC, { enabled: true });
+				const installErr = managementMessage(installed);
+				if (installed?.ok === false || installErr) {
+					await writeStatus({
+						phase: "error",
+						error: `Install failed: ${installErr || "unknown"}`,
+						spec: SUITE_SPEC,
+					});
+					return;
+				}
+				await writeStatus({ phase: "done", spec: SUITE_SPEC });
+			} catch (err) {
+				await writeStatus({
+					phase: "error",
+					error: err instanceof Error ? err.message : String(err),
+					spec: SUITE_SPEC,
+				});
+			}
+		})().catch((err) => {
+			console.warn(`[${name}] suite reinstall crashed:`, err);
+		});
+	});
+}
+
 /**
  * @param {any} ctx
  */
 function registerRpc(ctx) {
+	const pluginManager = ctx.get?.("pluginManager") || ctx.pluginManager;
 	const dispose = registerRpcChannel(ctx, RPC_CHANNEL, async (endpoint) => {
-			try {
-				switch (endpoint) {
-					case "customIds":
-						return ok({
-							ids: await collectCustomIds(),
-							generatedAt: Date.now(),
-						});
-					case "catalogMeta":
-						return ok({
-							ids: await collectCustomIds(),
-							descriptions: await collectDescriptions(),
-							generatedAt: Date.now(),
-						});
-					default:
-						return transportError(new Error(`dsh-plugin-list-filter unknown endpoint: ${endpoint}`));
+		try {
+			switch (endpoint) {
+				case "customIds":
+					return ok({
+						ids: await collectCustomIds(),
+						generatedAt: Date.now(),
+					});
+				case "catalogMeta":
+					return ok({
+						ids: await collectCustomIds(),
+						descriptions: await collectDescriptions(),
+						generatedAt: Date.now(),
+					});
+				case "suiteStatus": {
+					const mode = await detectInstallMode(pluginManager);
+					const status = await readStatus();
+					return ok({ mode, status, spec: SUITE_SPEC, suiteName: SUITE_NAME });
 				}
-			} catch (error) {
-				return transportError(error);
+				case "suiteUpdate": {
+					const mode = await detectInstallMode(pluginManager);
+					if (mode.mode !== "suite") {
+						return transportError(new Error(mode.detail));
+					}
+					if (!pluginManager?.removeBundle || !pluginManager?.installBundle) {
+						return transportError(new Error("pluginManager missing remove/install"));
+					}
+					await writeStatus({ phase: "queued", spec: SUITE_SPEC });
+					queueSuiteReinstall(pluginManager);
+					return ok({ started: true, spec: SUITE_SPEC });
+				}
+				default:
+					return transportError(new Error(`dsh-plugin-list-filter unknown endpoint: ${endpoint}`));
 			}
-		},
-		{ authority: "loopback" },
-	);
+		} catch (error) {
+			return transportError(error);
+		}
+	}, { authority: "loopback" });
 	return () => dispose();
 }
 
@@ -204,9 +306,16 @@ function registerRpc(ctx) {
  * @param {any} ctx
  */
 function apply(ctx) {
-	ctx.inject(["connection", "webServer"], (connectionCtx) => {
+	ctx.inject(["connection", "webServer", "pluginManager"], (connectionCtx) => {
 		connectionCtx.effect(() => registerRpc(connectionCtx), `${name}: rpc`);
 	});
 }
 
-export { apply, name, collectCustomIds, collectDescriptions, moduleShortName, inject };
+export {
+	apply,
+	name,
+	collectCustomIds,
+	collectDescriptions,
+	moduleShortName,
+	inject,
+};

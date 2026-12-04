@@ -190,31 +190,37 @@ export async function ensureAria2(cfg) {
 /**
  * @param {Record<string, unknown>} row
  */
+function jsonNumber(value) {
+	const n = Number(value || 0);
+	return Number.isFinite(n) ? n : 0;
+}
+
 export function mapDownload(row) {
-	const total = Number(row.totalLength || 0);
-	const completed = Number(row.completedLength || 0);
+	const total = jsonNumber(row.totalLength);
+	const completed = jsonNumber(row.completedLength);
 	const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
 	const files = Array.isArray(row.files)
 		? row.files.map((f) => {
 				const path = f?.path;
 				const name = Array.isArray(path) ? path.join("/") : String(path || "");
-				return { path: name, length: Number(f?.length || 0) };
+				return { path: name, length: jsonNumber(f?.length) };
 			})
 		: [];
 	const dir = typeof row.dir === "string" ? row.dir : "";
-	return {
+	const mapped = {
 		gid: String(row.gid || ""),
 		status: String(row.status || "unknown"),
 		name: files[0]?.path?.split("/").pop() || dir || String(row.gid || ""),
 		progressPercent: pct,
 		totalLength: total,
 		completedLength: completed,
-		downloadSpeed: Number(row.downloadSpeed || 0),
-		uploadSpeed: Number(row.uploadSpeed || 0),
+		downloadSpeed: jsonNumber(row.downloadSpeed),
+		uploadSpeed: jsonNumber(row.uploadSpeed),
 		dir,
 		files,
-		errorMessage: row.errorMessage ? String(row.errorMessage) : undefined,
 	};
+	if (row.errorMessage) mapped.errorMessage = String(row.errorMessage);
+	return mapped;
 }
 
 const DOWNLOAD_KEYS = [

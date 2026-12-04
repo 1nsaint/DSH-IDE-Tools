@@ -55,9 +55,13 @@ window.__ModuleLoader__.load({
 		}
 
 		async function callRpc(connection, endpoint, payload) {
+			return callChannel(connection, RPC, endpoint, payload);
+		}
+
+		async function callChannel(connection, channel, endpoint, payload) {
 			const rpc = connection?.rpc;
 			if (!rpc?.call) throw new Error("RPC unavailable");
-			const res = await rpc.call(RPC, endpoint, payload ?? {});
+			const res = await rpc.call(channel, endpoint, payload ?? {});
 			if (res?.ok === false) {
 				throw new Error(res?.error?.message || "RPC failed");
 			}
@@ -87,6 +91,8 @@ window.__ModuleLoader__.load({
 			const [status, setStatus] = React.useState("");
 			const [meta, setMeta] = React.useState({ categoryMeta: [], presets: [] });
 			const [cfg, setCfg] = React.useState(null);
+			const [lazySchemas, setLazySchemas] = React.useState(null);
+			const [lazyLocked, setLazyLocked] = React.useState(false);
 
 			const load = React.useCallback(async () => {
 				setLoading(true);
@@ -97,6 +103,13 @@ window.__ModuleLoader__.load({
 					setMeta({ categoryMeta: data.categoryMeta || [], presets: data.presets || [] });
 				} catch (err) {
 					setStatus(err instanceof Error ? err.message : String(err));
+				}
+				try {
+					const lite = await callChannel(connection, "/lite-tools", "get");
+					setLazySchemas(Boolean(lite.enabled));
+					setLazyLocked(Boolean(lite.locked));
+				} catch {
+					setLazySchemas(null);
 				} finally {
 					setLoading(false);
 				}
@@ -145,6 +158,24 @@ window.__ModuleLoader__.load({
 					const data = await callRpc(connection, "applyPreset", { preset });
 					setCfg(data.config);
 					setStatus(`Applied “${preset}”.`);
+				} catch (err) {
+					setStatus(err instanceof Error ? err.message : String(err));
+				} finally {
+					setSaving(false);
+				}
+			};
+
+			const setLazy = async (on) => {
+				setSaving(true);
+				setStatus("");
+				try {
+					const lite = await callChannel(connection, "/lite-tools", "set", { enabled: on });
+					setLazySchemas(Boolean(lite.enabled));
+					setStatus(
+						on
+							? "Lazy schemas on. Open a new session — this chat still has the previous tool list."
+							: "Lazy schemas off. Open a new session to send full tool schemas again.",
+					);
 				} catch (err) {
 					setStatus(err instanceof Error ? err.message : String(err));
 				} finally {
@@ -204,6 +235,31 @@ window.__ModuleLoader__.load({
 					"p",
 					{ className: "rtSEdW_intro" },
 					"Trim agent context for local / small GPUs: disabled categories are removed from each model request (not just blocked at runtime), with optional truncation / stubs so browser + search dumps do not balloon prefill.",
+				),
+				React.createElement(
+					"div",
+					{ className: "rtSEdW_group" },
+					React.createElement("p", { className: "rtSEdW_groupHead" }, "Lazy tool schemas"),
+					React.createElement(
+						"p",
+						{ className: "rtSEdW_intro", style: { marginBottom: 8 } },
+						"The model keeps every enabled tool, but only sees names until it asks. expand_tool returns that tool’s schema; invoke_tool runs it. Full JSON schemas stay out of the prompt.",
+					),
+					lazySchemas === null
+						? React.createElement("p", { className: "dla_status" }, "Lazy schema plugin is not loaded.")
+						: React.createElement(
+							"label",
+							{ className: "dla_toggle" },
+							React.createElement("input", {
+								type: "checkbox",
+								checked: lazySchemas,
+								disabled: saving || lazyLocked,
+								onChange: (e) => void setLazy(e.target.checked),
+							}),
+							lazyLocked
+								? "Load tool instructions on demand (locked by LITE_TOOLS)"
+								: "Load tool instructions on demand",
+						),
 				),
 				React.createElement(
 					"div",

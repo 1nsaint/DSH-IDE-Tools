@@ -89,6 +89,17 @@ export async function remoteWrite(args) {
 	return { ok: true, version: null };
 }
 
+/** Binary upload to a remote dssh:// path (Buffer or base64). */
+export async function remoteUpload(args) {
+	const resolved = await resolveDsshPath(args.path);
+	if (!resolved) throw new Error("invalid dssh path");
+	const buf = Buffer.isBuffer(args.content)
+		? args.content
+		: Buffer.from(String(args.base64 || ""), "base64");
+	await remoteWriteFile(resolved.hostId, resolved.remotePath, buf);
+	return { ok: true, path: args.path, size: buf.length };
+}
+
 export async function remoteMkdirEntry(args) {
 	const resolved = await resolveDsshPath(args.path);
 	if (!resolved) throw new Error("invalid dssh path");

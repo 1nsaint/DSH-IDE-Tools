@@ -13,6 +13,7 @@ import {
 	saveConfig,
 	normalizeConfig,
 	isToolAllowed,
+	effectiveCategories,
 	buildToolDenyList,
 	syncJetsonStreamTimeout,
 	flattenTextContent,
@@ -80,7 +81,34 @@ function applyAgentToolRestrictions(toolsSvc, agent, cfg) {
 	agentCtx.tools.restrict({ deny });
 }
 
-const ALREADY_SHRUNK_RE = /\[dsh-local-agent: tool result |\.\.\. tool result middle pruned \.\.\.|chars omitted from model context/i;
+// Real cache stubs only. A mid-turn truncate also says "chars omitted", and that must
+// still be eligible to collapse once it is no longer a recent result.
+const ALREADY_SHRUNK_RE = /\[dsh-local-agent: tool result |\.\.\. tool result middle pruned \.\.\./i;
+
+/** Latest web_fetch stays page-sized. A search result stays whole so snippets are not cut mid-fact. */
+const PAGE_RESULT_CHARS = 12_000;
+const SEARCH_RESULT_CHARS = 24_000;
+const OTHER_HEAVY_CHARS = 4_000;
+
+function currentResultCap(cfg, name) {
+	const hard = Number(cfg.hardMaxInlineChars) || 48_000;
+	const heavyMax = Number(cfg.heavyMaxInlineChars) || OTHER_HEAVY_CHARS;
+	if (name === "web_search") {
+		return Math.min(hard, Math.max(heavyMax, SEARCH_RESULT_CHARS));
+	}
+	if (name === "web_fetch") {
+		return Math.min(hard, Math.max(heavyMax, PAGE_RESULT_CHARS));
+	}
+	if (
+		name.startsWith("browser_")
+		|| name === "bash"
+		|| name === "pwsh"
+		|| name === "read"
+	) {
+		return Math.min(hard, Math.max(heavyMax, OTHER_HEAVY_CHARS));
+	}
+	return hard;
+}
 
 const CF_BODY_RE =
 	/just a moment|cf-browser-verification|challenge-platform|cdn-cgi\/challenge|_cf_chl|checking your browser before accessing|enable javascript and cookies to continue/i;
@@ -94,6 +122,49 @@ const MAX_SAME_BASH_FAIL = 2;
 const BASH_FAIL_WINDOW_MS = 5 * 60 * 1000;
 /** @type {Map<string, { count: number, at: number }>} */
 const bashFailCounts = new Map();
+const WEB_FETCH_WINDOW_MS = 10 * 60 * 1000;
+/** Third identical call in the window is a loop. Different URLs and queries are unlimited. */
+const MAX_SAME_WEB = 3;
+/** @type {Map<string, Map<string, { count: number, at: number }>>} */
+const webRepeatCounts = new Map();
+
+function webRepeatKey(exec) {
+	const args = exec.arguments ?? exec.args ?? exec.input;
+	if (!args || typeof args !== "object") return "";
+	if (exec.name === "web_fetch") {
+		const url = String(args.url || "").trim();
+		return url ? `fetch:${url}` : "";
+	}
+	if (exec.name === "web_search") {
+		const query = String(args.query || args.q || "").trim();
+		return query ? `search:${query}` : "";
+	}
+	return "";
+}
+
+function webFetchRepeatReason(exec) {
+	if (exec?.name !== "web_fetch" && exec?.name !== "web_search") return undefined;
+	const key = webRepeatKey(exec);
+	if (!key) return undefined;
+	const sessionId = exec.agent?.session?.id || "global";
+	const now = Date.now();
+	let bucket = webRepeatCounts.get(sessionId);
+	if (!bucket) {
+		bucket = new Map();
+		webRepeatCounts.set(sessionId, bucket);
+	}
+	let rec = bucket.get(key);
+	if (!rec || now - rec.at > WEB_FETCH_WINDOW_MS) rec = { count: 0, at: now };
+	rec.count += 1;
+	rec.at = now;
+	bucket.set(key, rec);
+	if (rec.count < MAX_SAME_WEB) return undefined;
+	const what = exec.name === "web_search" ? "search" : "URL";
+	return (
+		`STOP: this same ${what} was already called ${rec.count} times. ` +
+		`Do not call ${exec.name} again for it. A different ${what} is fine.`
+	);
+}
 
 function bashCommandOf(args) {
 	if (!args || typeof args !== "object") return "";
@@ -225,8 +296,12 @@ async function shrinkOlderToolResults(session, cfg, logCtx, agentCtx) {
 	if (!session?.surface?.nodes || typeof session.eventAt !== "function") return 0;
 
 	const toolResults = [];
+	const nameByCall = new Map();
 	for (const seq of [...session.surface.nodes]) {
 		const event = session.eventAt(seq);
+		if (event?.type === "tool/call" && event.data?.callId && event.data?.name) {
+			nameByCall.set(String(event.data.callId), String(event.data.name));
+		}
 		if (event?.type === "tool/result") toolResults.push({ seq, event });
 	}
 	const keep = Math.max(0, Number(cfg.keepRecentToolResults) || 0);
@@ -253,12 +328,8 @@ async function shrinkOlderToolResults(session, cfg, logCtx, agentCtx) {
 			if (ALREADY_SHRUNK_RE.test(text)) continue;
 
 			const sessionId = session.id;
-			const toolName = String(
-				event.data?.message?.source?.toolName
-				|| event.data?.message?.source?.name
-				|| event.data?.message?.toolName
-				|| "tool",
-			).slice(0, 48);
+			const callId = event.data?.message?.toolCallId;
+			const toolName = String(nameByCall.get(String(callId || "")) || "tool").slice(0, 48);
 			let newText = null;
 
 			// Stub anything past stubAfterChars (default ~1.2k) — not a soft 6k "truncate".
@@ -533,32 +604,16 @@ async function shrinkToolResultForModel(scope, exec, result, decision) {
 		};
 	}
 
-	// Deferred mode: heavy dumps get a tight mid-turn cap (or an immediate stub for
-	// browser_snapshot). Older results are stubbed on agent/pre-step every shrinkEverySteps.
-	// Previously heavy tools stayed at maxInlineChars (6k) × keepRecent — that made
-	// one browser spiral go from fast to unusable inside the same turn.
+	// Deferred mode: the newest web_fetch/web_search stay page-sized. Older results
+	// are stubbed on agent/pre-step. browser_snapshot is stubbed immediately (refs only).
 	if (cfg.deferToolResultShrink) {
-		const hard = cfg.hardMaxInlineChars || 48_000;
-		const soft = cfg.maxInlineChars || 6_000;
-		const heavySoft = Math.min(
-			soft,
-			Number(cfg.heavyMaxInlineChars) || 1_500,
-		);
 		const name = String(exec.name || "");
-		const heavy =
-			name.startsWith("browser_")
-			|| name === "web_search"
-			|| name === "web_fetch"
-			|| name === "bash"
-			|| name === "pwsh"
-			|| name === "read";
 		const stubFloor = Number(cfg.stubAfterChars) || 1_200;
-		const cap = heavy ? Math.min(hard, heavySoft) : hard;
+		const cap = currentResultCap(cfg, name);
 
 		// Snapshots: keep ref list only — full body on host. Model needs refs, not 6k YAML.
 		if (
-			heavy
-			&& cfg.stubToolResults
+			cfg.stubToolResults
 			&& name === "browser_snapshot"
 			&& text.length >= stubFloor
 			&& sessionId
@@ -686,6 +741,8 @@ export function apply(ctx, cordisConfig = {}) {
 			}
 			const bashDeny = bashLoopGuardReason(exec);
 			if (bashDeny) return bashDeny;
+			const fetchDeny = webFetchRepeatReason(exec);
+			if (fetchDeny) return fetchDeny;
 			return undefined;
 		});
 
@@ -754,11 +811,19 @@ export function apply(ctx, cordisConfig = {}) {
 					if (!wantHint) return "";
 					const parts = [];
 					if (activeConfig.liteSystemHint || activeConfig.preset === "lite" || activeConfig.preset === "jetson") {
+						const cats = effectiveCategories(activeConfig);
+						const webHint = cats.browser
+							? "Never curl/wget public websites. Prefer web_search/web_fetch; use browser_* only when you must interact."
+							: cats.web
+								? "Never curl/wget public websites. Prefer web_search then web_fetch; browser tools are disabled in this preset."
+								: "Avoid fetching large remote pages into context; keep tool outputs small.";
 						parts.push(
 							"Local-model mode: keep turns small — prefer targeted read (offset/limit), minimal edits, and avoid repeating full file contents in prose.",
 							"Disabled Lite mode categories are omitted from tool lists and blocked at runtime.",
-							"Never curl/wget public websites (Cloudflare HTML dumps kill context). For the open web use browser_navigate + browser_snapshot on Remote Chromium; bash is for local/shell work only.",
+							webHint,
+							"Bash is for local/shell/Docker/LAN only.",
 							"Never rewrite the same plan in Think/prose — call a tool or answer the user in one short reply. Do not narrate retries.",
+							"No RAM for subagents: do not call agent() or the subagent tool. A workflow script may fetch(public https URL) itself and must return only the compact JSON it needs. Different searches and URLs are fine. Do not keep calling web_fetch or web_search for the same URL or query.",
 						);
 					}
 					if (activeConfig.breakGenerationLoops !== false) {
@@ -774,7 +839,7 @@ export function apply(ctx, cordisConfig = {}) {
 					if (activeConfig.stubToolResults || activeConfig.deferToolResultShrink) {
 						parts.push(
 							activeConfig.deferToolResultShrink
-								? "Tool outputs stay full during a turn; after the turn ends older ones may become short cache summaries — re-read the cited host path if you need the full body again."
+								? "The latest web_search result stays whole. The latest web_fetch stays about 12k chars. Older tool outputs become a short preview plus a host path — read that path if you need the full body. Do not invent numbers that were not in the snippet; web_fetch the URL instead."
 								: "Large tool outputs may be replaced with cache references; use read on the cited host path to recover them.",
 						);
 					}

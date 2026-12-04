@@ -4,6 +4,13 @@ import { homedir } from "node:os";
 
 /** Example only — never used as a live default (user CDP lives in plugins-data). */
 const CDP_HTTP_PLACEHOLDER = "http://127.0.0.1:9222";
+/** Idle-gated companion on this host. A CDP connect unpauses Chrome. */
+const COMPANION_CDP_HTTP = "http://192.168.0.130:9222";
+
+function companionCdpHttp() {
+	const fromEnv = String(process.env.DSH_BROWSER_CDP_HTTP || "").trim().replace(/\/+$/, "");
+	return fromEnv || COMPANION_CDP_HTTP;
+}
 
 function configPath() {
 	const home = process.env.DSH_HOME || join(homedir(), ".dsh");
@@ -67,6 +74,7 @@ const DEFAULT_CDP_HTTP = CDP_HTTP_PLACEHOLDER;
 export {
 	CDP_HTTP_PLACEHOLDER,
 	DEFAULT_CDP_HTTP,
+	companionCdpHttp,
 	configPath,
 	defaultConfig,
 	loadConfig,

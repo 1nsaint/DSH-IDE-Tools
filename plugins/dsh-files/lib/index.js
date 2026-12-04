@@ -1,13 +1,13 @@
 // dsh-files — standalone filesystem Remote for sidebar + Code tab.
 // Gateway: POST /api/files/<method>
-// Methods: root | list | search | read | write | remove | rename | stat | download
+// Methods: root | list | search | read | write | upload | remove | rename | stat | download
 //
 // Independent of dsh-filelens (UI). Same containment rules:
 //   - guard fail-closed when root is supplied
 //   - write / remove REQUIRE an explicit root
 // Remote dssh:// paths are handled via dsh-ssh-workspace SFTP bridge.
 import path from "node:path";
-import { cp, readFile, rename, rm } from "node:fs/promises";
+import { cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";
 import * as ssh from "./ssh-delegate.js";
 
@@ -21,7 +21,7 @@ export class FilesService extends TypertRemoteService {
 		this.fs = ctx.get("fs");
 		this.sandboxPolicy = ctx.get("sandboxPolicy");
 
-		const invocations = ["root", "list", "stat", "search", "read", "write", "mkdir", "remove", "rename", "move", "copy", "download"].map((method) => ({
+		const invocations = ["root", "list", "stat", "search", "read", "write", "upload", "mkdir", "remove", "rename", "move", "copy", "download"].map((method) => ({
 			id: "dsh-files#files/" + method,
 			service: "files",
 			namespace: "files",
@@ -386,6 +386,52 @@ export class FilesService extends TypertRemoteService {
 				: undefined;
 			const outcome = await this.fs.writeText(target, a.text, expected);
 			return { ok: true, version: outcome.version };
+		} catch (err) {
+			return this.fail(err);
+		}
+	}
+
+	/**
+	 * Binary upload from the browser (base64). Used by sidebar "Upload" / OS drag-drop.
+	 * Overwrites an existing file at the same path.
+	 */
+	async upload(args) {
+		const a = args && typeof args === "object" ? args : {};
+		if (typeof a.path !== "string" || !a.path || typeof a.base64 !== "string") {
+			return { ok: false, kind: "error", message: "missing path/base64" };
+		}
+		const root = typeof a.root === "string" && a.root ? a.root : null;
+		let buf;
+		try {
+			buf = Buffer.from(a.base64, "base64");
+		} catch (err) {
+			return { ok: false, kind: "error", message: "invalid base64" };
+		}
+		if (!buf.length && a.base64.length > 0) {
+			return { ok: false, kind: "error", message: "invalid base64" };
+		}
+		if (buf.length > this.MAX_DOWNLOAD) {
+			return {
+				ok: false,
+				kind: "too-large",
+				message: `file too large to upload (${buf.length} bytes; max ${this.MAX_DOWNLOAD})`,
+			};
+		}
+		if (ssh.pathIsRemote(a.path) || ssh.pathIsRemote(root)) {
+			try {
+				return await ssh.remoteUpload({ ...a, content: buf });
+			} catch (err) {
+				return this.fail(err);
+			}
+		}
+		if (!root) return { ok: false, kind: "error", message: "upload requires an explicit root" };
+		try {
+			const target = await this.fs.resolve(a.path);
+			await this.guard(root, target);
+			const abs = this.fs.processPath(target);
+			await mkdir(path.dirname(abs), { recursive: true });
+			await writeFile(abs, buf);
+			return { ok: true, path: a.path, size: buf.length };
 		} catch (err) {
 			return this.fail(err);
 		}

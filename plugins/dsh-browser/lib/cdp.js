@@ -61,7 +61,7 @@ export class CdpSession {
 		this.httpBase = httpBase;
 
 		const versionRes = await fetch(`${httpBase}/json/version`, {
-			signal: AbortSignal.timeout(8000),
+			signal: AbortSignal.timeout(30_000),
 		});
 		if (!versionRes.ok) {
 			throw new Error(`CDP unreachable at ${httpBase} (HTTP ${versionRes.status})`);
@@ -70,7 +70,7 @@ export class CdpSession {
 		// Reuse an existing page — json/new every connect burned CF cookies and
 		// opened cold tabs that always hit a hard Turnstile.
 		const listRes = await fetch(`${httpBase}/json/list`, {
-			signal: AbortSignal.timeout(8000),
+			signal: AbortSignal.timeout(30_000),
 		});
 		const list = await listRes.json();
 		const pages = (Array.isArray(list) ? list : []).filter((t) => t?.type === "page");
@@ -87,7 +87,7 @@ export class CdpSession {
 			try {
 				const created = await fetch(`${httpBase}/json/new?about:blank`, {
 					method: "PUT",
-					signal: AbortSignal.timeout(8000),
+					signal: AbortSignal.timeout(30_000),
 				});
 				if (created.ok) target = await created.json();
 			} catch {
@@ -837,7 +837,7 @@ export const remoteBrowser = new CdpSession();
 
 export async function testCdpHttp(httpBase) {
 	const base = String(httpBase || "").replace(/\/+$/, "");
-	const res = await fetch(`${base}/json/version`, { signal: AbortSignal.timeout(8000) });
+	const res = await fetch(`${base}/json/version`, { signal: AbortSignal.timeout(30_000) });
 	if (!res.ok) throw new Error(`HTTP ${res.status}`);
 	const data = await res.json();
 	return {

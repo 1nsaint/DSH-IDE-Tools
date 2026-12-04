@@ -22,12 +22,13 @@ window.__ModuleLoader__.load({
 			".dcd_fill{fill:none;stroke:var(--dsw-alias-label-tertiary);stroke-width:2px;stroke-linecap:round}",
 			/* Keep the dock row from collapsing when stock entries render nothing. */
 			".uV2eYG_dock{min-height:24px!important;width:100%!important;justify-content:center!important}",
-			/* Prefer our always-on pills. Split-view also forces display:inline-flex on
-			   stock bOPqQW_/JObwrW_ — beat that with higher specificity. */
-			".uV2eYG_dock [data-composer-stats]:not([data-dsh-always-stats]),"
-			+ "[class*=\"_root\"][data-dsh-split=\"1\"] .uV2eYG_dock [data-composer-stats]:not([data-dsh-always-stats]),"
-			+ "[class*=\"_root\"][data-dsh-split=\"1\"] .uV2eYG_dock [class*=\"bOPqQW_root\"]:not([data-dsh-always-stats]),"
-			+ "[class*=\"_root\"][data-dsh-split=\"1\"] .uV2eYG_dock [class*=\"OPqQW_root\"]:not([data-dsh-always-stats])"
+			/* Prefer our always-on pills. Stock StatsPills are span.bOPqQW_anchor
+			   [data-composer-stat] inside the dock slot, not a bOPqQW_root. */
+			".uV2eYG_dock:has([data-dsh-always-stats]) [data-composer-stat],"
+			+ ".uV2eYG_dock:has([data-dsh-always-stats]) [class*=\"bOPqQW_anchor\"],"
+			+ ".uV2eYG_dock:has([data-dsh-always-stats]) [class*=\"OPqQW_anchor\"],"
+			+ "[class*=\"_root\"][data-dsh-split=\"1\"] .uV2eYG_dock:has([data-dsh-always-stats]) [data-composer-stat],"
+			+ "[class*=\"_root\"][data-dsh-split=\"1\"] .uV2eYG_dock:has([data-dsh-always-stats]) [class*=\"bOPqQW_anchor\"]"
 			+ "{display:none!important}",
 			".uV2eYG_dock > .JObwrW_root,"
 			+ ".uV2eYG_dock > [class*=\"JObwrW_root\"],"
@@ -69,8 +70,26 @@ window.__ModuleLoader__.load({
 
 		function formatTps(stats) {
 			if (!stats || !(stats.decodeMs > 0) || !(stats.decodeTokens > 0)) return null;
-			const tps = stats.decodeTokens / (stats.decodeMs / 1000);
+			return formatRate(stats.decodeTokens / (stats.decodeMs / 1000));
+		}
+
+		function formatRate(tps) {
+			if (!(tps > 0) || !Number.isFinite(tps)) return null;
 			return `${tps >= 100 ? Math.round(tps) : Math.round(tps * 10) / 10} tok/s`;
+		}
+
+		/** Rough decode size while usage has not landed yet. Qwen English is ~4 chars/token. */
+		function partialChars(partial) {
+			const blocks = partial?.blocks;
+			if (!Array.isArray(blocks)) return 0;
+			let chars = 0;
+			for (const block of blocks) {
+				if (!block) continue;
+				if (typeof block.text === "string") chars += block.text.length;
+				if (typeof block.argsRaw === "string") chars += block.argsRaw.length;
+				if (typeof block.name === "string") chars += block.name.length;
+			}
+			return chars;
 		}
 
 		function cacheHitPercent(usage) {
@@ -94,6 +113,23 @@ window.__ModuleLoader__.load({
 			};
 		}
 
+		function usageOutputTokens(usage) {
+			if (typeof usage !== "object" || usage === null) return null;
+			const value = usage.outputTokens;
+			return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+		}
+
+		/** Mirror stock StatsPills fold so tok/s works when sessionStats lags. */
+		function assistantStepReading(node) {
+			const timing = node?.timing;
+			return {
+				decodeMs: timing !== undefined && timing.firstTokenTime !== null
+					? Math.max(0, timing.completedTime - timing.firstTokenTime)
+					: null,
+				outputTokens: usageOutputTokens(node?.usage),
+			};
+		}
+
 		function deriveStats(nodes) {
 			const turns = new Set();
 			let steps = 0;
@@ -106,6 +142,11 @@ window.__ModuleLoader__.load({
 				if (node?.kind !== "assistant") continue;
 				turns.add(node.turn);
 				steps += 1;
+				const reading = assistantStepReading(node);
+				if (reading.decodeMs !== null && reading.outputTokens !== null) {
+					decodeMs += reading.decodeMs;
+					decodeTokens += reading.outputTokens;
+				}
 			}
 			return { turns: turns.size, steps, decodeMs, decodeTokens };
 		}
@@ -185,6 +226,7 @@ window.__ModuleLoader__.load({
 			const statsRaw = useProjection("sessionStats");
 			const pressureRaw = useProjection("contextPressure");
 			const nodes = useChat((s) => s?.legacy?.nodes ?? null);
+			const partial = useChat((s) => s?.legacy?.partial ?? null);
 			// Safety net: if projection faces miss a notify, re-read while the agent runs.
 			const [, setPulse] = React.useState(0);
 			React.useEffect(() => {
@@ -219,9 +261,20 @@ window.__ModuleLoader__.load({
 
 			const occ = occupancy(pressure);
 
-			const turns = stats.turns ?? 0;
-			const steps = stats.steps ?? 0;
-			const tps = formatTps(stats);
+			const liveChars = running ? partialChars(partial) : 0;
+			const liveKey = partial ? `${partial.turn ?? 0}:${partial.step ?? 0}` : "";
+			const liveClock = React.useRef({ key: "", at: 0 });
+			if (!running || liveChars <= 0) {
+				liveClock.current = { key: "", at: 0 };
+			} else if (liveClock.current.key !== liveKey) {
+				liveClock.current = { key: liveKey, at: Date.now() };
+			}
+			const liveMs = liveClock.current.at > 0 ? Date.now() - liveClock.current.at : 0;
+			const liveTps = liveMs >= 400 ? formatRate((liveChars / 4) / (liveMs / 1000)) : null;
+
+			const turns = Math.max(stats.turns ?? 0, running && partial?.turn ? partial.turn : 0);
+			const steps = (stats.steps ?? 0) + (running && liveChars > 0 ? 1 : 0);
+			const tps = liveTps || formatTps(stats);
 			const totalTokens = usage ? billedInput(usage) + (usage.outputTokens ?? 0) : 0;
 			const cache = usage ? cacheHitPercent(usage) : null;
 			const pct = occ?.percent;

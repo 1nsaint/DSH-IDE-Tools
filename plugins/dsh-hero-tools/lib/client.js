@@ -85,6 +85,7 @@ window.__ModuleLoader__.load({
 			"Containers",
 			"Terminal",
 			"Downloads",
+			"Media",
 			"Browser",
 			"Database",
 			"Scheduled",
@@ -98,6 +99,7 @@ window.__ModuleLoader__.load({
 			Containers: "containers",
 			Terminal: "terminal",
 			Downloads: "torrent",
+			Media: "doc-media",
 			Browser: "browser",
 			Database: "db",
 			Scheduled: "scheduled",
@@ -115,6 +117,7 @@ window.__ModuleLoader__.load({
 			Containers: lucide(`<path d="M22 7.7c0-.6-.4-1.2-.8-1.5l-6.3-3.9a1.72 1.72 0 0 0-1.7 0l-10.3 6c-.5.2-.9.8-.9 1.4v6.6c0 .5.4 1.2.8 1.5l6.3 3.9a1.72 1.72 0 0 0 1.7 0l10.3-6c.5-.3.9-1 .9-1.5Z"/><path d="M10 21.9V14L2.1 9.1"/><path d="m10 14 11.9-6.9"/><path d="M14 19.8v-8.1"/><path d="M18 17.5V9.4"/>`),
 			Terminal: lucide(`<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>`),
 			Downloads: lucide(`<path d="M12 15V3"/><path d="m7 10 5 5 5-5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>`),
+			Media: lucide(`<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>`),
 			Database: lucide(`<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/>`),
 			Scheduled: lucide(`<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>`),
 			Trajectory: lucide(`<circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/>`),
@@ -219,8 +222,13 @@ window.__ModuleLoader__.load({
 }
 .dsh-hero-header [class*="_titleRow"]{display:flex;align-items:center;gap:12px;min-width:0;width:100%;flex-wrap:nowrap}
 .dsh-hero-header [class*="_titleCluster"]{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 auto;width:auto!important;max-width:100%}
-/* Stock blank session header still mounts the right-sidebar toggle; hide it once we adopt the corner. */
-[class*="_root"][data-phase=hero] [class*="_header"][class*="_headerBlank"]{display:none!important}
+/* Stock blank/sessionless header still mounts the right-sidebar toggle; hide once we adopt the corner. */
+[class*="_root"][data-phase=hero] [class*="_header"][class*="_headerBlank"],
+[class*="_root"][data-phase=hero] [class*="_header"][class*="_headerSessionless"]:not(.dsh-hero-header):not([data-dsh-hero-header-host]){
+  display:none!important
+}
+/* Any leftover stock tab strip inside hero (pre-chrome or race) — ours use data-dsh-hero-tabs. */
+[class*="_root"][data-phase=hero] [class*="_tabs"]:not([data-dsh-hero-tabs]){display:none!important}
 .dsh-hero-header .dsh-hero-title{
   font-size:14px;font-weight:500;line-height:20px;color:var(--dsw-alias-label-primary);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
@@ -315,7 +323,8 @@ window.__ModuleLoader__.load({
 		}
 
 		function allTablists(root) {
-			const list = (root || document).querySelectorAll?.('[role="tablist"][class*="_tabs"], [class*="_tabs"][role="tablist"]');
+			const scope = root || document;
+			const list = scope.querySelectorAll?.("[data-dsh-hero-tabs]");
 			return list ? [...list] : [];
 		}
 
@@ -659,10 +668,18 @@ window.__ModuleLoader__.load({
 			});
 		}
 
+		function heroChromeMissing(root) {
+			if (!(root instanceof HTMLElement)) return true;
+			const host = root.querySelector(":scope > [data-dsh-hero-header-host]");
+			return !host
+				|| !host.querySelector("[data-dsh-hero-tabs]")
+				|| !host.querySelector("[data-dsh-hero-header-actions]");
+		}
+
 		function maintainHeroChrome() {
 			purgeHeroChromeFromNonHeroRoots();
 			const root = document.querySelector('[class*="_root"][data-phase=hero]');
-			if (!root) return;
+			if (!root) return false;
 			const { headerHost } = ensureHeroChrome(root);
 			adoptStockHeaderCorner(root, headerHost);
 			patchComposerPreviewBadges();
@@ -671,6 +688,40 @@ window.__ModuleLoader__.load({
 				const label = readActiveLabel();
 				requestAnimationFrame(() => openLabel(label || "Chat"));
 			}
+			return !!headerHost && !heroChromeMissing(root);
+		}
+
+		/** Keep hero title/tabs mounted — React remounts of wSkVaW_root can wipe our injected header. */
+		function startHeroChromeWatchdog() {
+			let timer = null;
+			let disposed = false;
+			const tick = () => {
+				if (disposed) return;
+				const root = document.querySelector('[class*="_root"][data-phase=hero]');
+				const ok = maintainHeroChrome();
+				const ms = !root ? 2_000 : (ok ? 1_200 : 250);
+				timer = window.setTimeout(tick, ms);
+			};
+			const mo = new MutationObserver(() => {
+				const root = document.querySelector('[class*="_root"][data-phase=hero]');
+				if (root && heroChromeMissing(root)) maintainHeroChrome();
+			});
+			try {
+				mo.observe(document.documentElement, {
+					subtree: true,
+					childList: true,
+					attributes: true,
+					attributeFilter: ["data-phase", "class"],
+				});
+			} catch {
+				/* ignore */
+			}
+			tick();
+			return () => {
+				disposed = true;
+				if (timer) window.clearTimeout(timer);
+				mo.disconnect();
+			};
 		}
 
 		function clearHeroChromeDom() {
@@ -788,9 +839,9 @@ window.__ModuleLoader__.load({
 
 		function onPointerDown(e) {
 			if (e.button !== 0) return;
-			const btn = e.target?.closest?.('[class*="_tabs"] [role="tab"]');
+			const btn = e.target?.closest?.("[data-dsh-hero-tabs] [role='tab']");
 			if (!(btn instanceof HTMLElement)) return;
-			const tabsEl = btn.closest('[class*="_tabs"]');
+			const tabsEl = btn.closest("[data-dsh-hero-tabs]");
 			const label = tabLabel(btn);
 			if (!label || !tabsEl) return;
 			press = { label, btn, tabsEl, x: e.clientX, y: e.clientY, active: false };
@@ -1105,8 +1156,7 @@ window.__ModuleLoader__.load({
 			ctx.effect(() => startTabChrome(), `${PLUGIN}: shared tab chrome`);
 
 			ctx.effect(() => {
-				maintainHeroChrome();
-				const id = window.setInterval(maintainHeroChrome, 1500);
+				const stopWatchdog = startHeroChromeWatchdog();
 				const onOpen = (e) => {
 					const toolId = e?.detail?.id;
 					if (toolId) syncHeroToolPanel(toolId);
@@ -1129,7 +1179,7 @@ window.__ModuleLoader__.load({
 				window.addEventListener("dsh-current-workspace-changed", onWorkspaceSwitch);
 				window.addEventListener("dsh-current-workspace-changed", refreshLocationBadges);
 				return () => {
-					window.clearInterval(id);
+					try { stopWatchdog(); } catch {}
 					window.removeEventListener(OPEN_EVENT, onOpen);
 					window.removeEventListener(CLOSE_EVENT, onClose);
 					window.removeEventListener("keydown", onKey);

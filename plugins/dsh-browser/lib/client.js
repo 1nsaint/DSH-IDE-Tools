@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
 		const REF_SOURCE = "browser-dom";
 		const STORE_KEY = "dsh-browser.view.v1";
 		const OPEN_EVENT = "dsh-open-browser-url";
-		const BUILD = "0.7.2-split-cf-clicks";
+		const BUILD = "0.7.4-split-agent-browser";
 		const CONFIG_EVENT = "dsh-browser-config";
 		const DT_SIZE = {
 			bottomMin: 160,
@@ -30,6 +30,81 @@ window.__ModuleLoader__.load({
 
 		/** Survives BrowserView unmount while another conversation.view tab is active. */
 		const pendingOpen = { url: null, listeners: new Set() };
+		/** Primary BrowserView iframe ref, so agent actions wait on the live frame. */
+		const primaryIframeRef = { current: null, owner: "" };
+		/** Agent browser stays in the split so the left tab can remain Chat. */
+		let agentPreferSplit = false;
+
+		function revealAgentBrowser() {
+			const openSplit = window.__dshOpenSplit;
+			if (typeof openSplit === "function" && openSplit("Browser")) {
+				agentPreferSplit = true;
+				const selected = document.querySelector('[class*="_tabs"] [role="tab"][aria-selected="true"]');
+				if (tabLabelOf(selected) === "Browser") {
+					for (const tab of document.querySelectorAll('[role="tab"]')) {
+						if (tabLabelOf(tab) === "Chat") {
+							activateControl(tab);
+							break;
+						}
+					}
+				}
+				return;
+			}
+			agentPreferSplit = false;
+			switchToBrowserTab();
+		}
+
+		function hostOf(raw) {
+			try { return new URL(String(raw || "")).host; } catch { return ""; }
+		}
+
+		/**
+		 * Wait until the primary iframe has the picker script on the page we just opened.
+		 * A snapshot posted during gate fetch is dropped, and the old 10s timer reported that as a timeout.
+		 */
+		function waitForAgentFrame(timeoutMs, requestedUrl) {
+			const host = hostOf(requestedUrl);
+			const started = Date.now();
+			return new Promise((resolve) => {
+				const tick = () => {
+					const iframe = primaryIframeRef.current?.current;
+					const target = String(viewCache.currentUrl || "");
+					const targetIsNew = !host || (target && target.includes(host));
+					let win = null;
+					let href = "";
+					let readyState = "";
+					try {
+						win = iframe?.contentWindow || null;
+						href = String(win?.location?.href || "");
+						readyState = String(iframe?.contentDocument?.readyState || "");
+					} catch { /* cross-origin or not mounted */ }
+					const onTarget = Boolean(
+						target && href && href !== "about:blank"
+						&& (href === target || href.startsWith(target)),
+					);
+					if (targetIsNew && onTarget && win?.__dshBrowserPicker) {
+						resolve({ ok: true, win });
+						return;
+					}
+					if (targetIsNew && onTarget && readyState === "complete" && win && !win.__dshBrowserPicker) {
+						resolve({
+							ok: false,
+							error: "That page did not return HTML the in-app browser can script. Use Remote Chromium, or web_search.",
+						});
+						return;
+					}
+					if (Date.now() - started >= timeoutMs) {
+						resolve({
+							ok: false,
+							error: "Browser page was not ready in time. The site is still loading through the gate, or it did not return HTML.",
+						});
+						return;
+					}
+					setTimeout(tick, 200);
+				};
+				tick();
+			});
+		}
 
 		function setPendingUrl(url) {
 			if (typeof url !== "string" || !url) return;
@@ -250,15 +325,49 @@ window.__ModuleLoader__.load({
 			return fromGateUrl(raw);
 		}
 
+		function tabLabelOf(el) {
+			return (el?.getAttribute?.("data-dsh-tab-label") || el?.getAttribute?.("aria-label") || el?.textContent || "").trim();
+		}
+
+		function activateControl(el) {
+			if (!(el instanceof HTMLElement)) return;
+			const opts = { bubbles: true, cancelable: true, view: window };
+			try {
+				el.dispatchEvent(new PointerEvent("pointerdown", opts));
+				el.dispatchEvent(new MouseEvent("mousedown", opts));
+				el.dispatchEvent(new PointerEvent("pointerup", opts));
+				el.dispatchEvent(new MouseEvent("mouseup", opts));
+			} catch { /* older viewers */ }
+			el.click();
+		}
+
 		function switchToBrowserTab() {
 			const tabs = document.querySelectorAll('[role="tab"]');
 			for (const tab of tabs) {
-				const label = (tab.getAttribute("data-dsh-tab-label") || tab.textContent || "").trim();
-				if (label === "Browser") {
-					tab.click();
+				if (tabLabelOf(tab) === "Browser") {
+					activateControl(tab);
 					return;
 				}
 			}
+			// Narrow layouts hide Browser inside the conversation-view overflow.
+			// Leaving it closed means the iframe never mounts and every agent action times out.
+			const more = document.querySelector('button[aria-label="More conversation views"]');
+			if (!(more instanceof HTMLElement)) return;
+			activateControl(more);
+			const pick = () => {
+				const items = document.querySelectorAll('[role="menuitem"]');
+				for (const item of items) {
+					if (tabLabelOf(item) === "Browser") {
+						activateControl(item);
+						return true;
+					}
+				}
+				return false;
+			};
+			if (pick()) return;
+			requestAnimationFrame(() => {
+				if (!pick()) setTimeout(pick, 50);
+			});
 		}
 
 		function liveUrlFromDetail(detail) {
@@ -480,8 +589,11 @@ window.__ModuleLoader__.load({
 .db_remoteFrame{width:100%;height:100%;object-fit:contain;background:#111;display:block;cursor:crosshair;touch-action:none}
 .db_remoteFrameHint{position:absolute;top:8px;right:8px;z-index:2;padding:3px 8px;border-radius:6px;font-size:10px;font-weight:600;background:rgba(0,0,0,.55);color:#fff;pointer-events:none}
 .db_remoteBadge{position:absolute;top:8px;left:8px;z-index:2;padding:3px 8px;border-radius:6px;font-size:10px;font-weight:600;letter-spacing:.02em;background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 85%,#000);color:#fff;pointer-events:none}
-.db_agentActivity{position:absolute;left:8px;right:8px;bottom:8px;z-index:3;max-height:132px;overflow:auto;padding:8px 10px;border-radius:8px;font-size:11px;line-height:1.35;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:color-mix(in srgb,var(--dsw-alias-bg-module-platform, #1a1a1a) 92%, transparent);color:var(--dsw-alias-label-primary,#eee);border:.5px solid var(--dsw-alias-border-l4, #444);pointer-events:none;box-shadow:0 4px 16px rgba(0,0,0,.25)}
-.db_agentActivityHead{font-weight:600;font-size:10px;letter-spacing:.04em;text-transform:uppercase;opacity:.7;margin-bottom:4px}
+.db_agentActivity{position:absolute;left:8px;bottom:8px;z-index:4;width:max-content;max-width:min(420px,calc(100% - 16px));overflow:hidden;padding:0;border-radius:8px;font-size:11px;line-height:1.35;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:color-mix(in srgb,var(--dsw-alias-bg-module-platform, #1a1a1a) 92%, transparent);color:var(--dsw-alias-label-primary,#eee);border:.5px solid var(--dsw-alias-border-l4, #444);pointer-events:auto;box-shadow:0 4px 16px rgba(0,0,0,.25)}
+.db_agentActivityOpen{width:min(420px,calc(100% - 16px))}
+.db_agentActivityHead{display:flex;align-items:center;gap:8px;width:100%;margin:0;padding:5px 10px;border:0;background:transparent;color:inherit;font:inherit;font-weight:600;font-size:10px;letter-spacing:.04em;text-transform:uppercase;text-align:left;cursor:pointer}
+.db_agentActivityCount{opacity:.7;font-variant-numeric:tabular-nums}
+.db_agentActivityBody{max-height:120px;overflow:auto;padding:0 10px 8px}
 .db_agentActivityRow{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .db_agentActivityRow[data-ok=false]{color:var(--dsw-alias-state-error-primary,#f66)}
 .db_agentActivityEmpty{opacity:.55}
@@ -1116,8 +1228,41 @@ window.__ModuleLoader__.load({
 			const [remoteMeta, setRemoteMeta] = React.useState({ url: "", title: "" });
 			const [remoteFrameMeta, setRemoteFrameMeta] = React.useState(null);
 			const [agentActivity, setAgentActivity] = React.useState([]);
+			const [activityOpen, setActivityOpen] = React.useState(() => {
+				try { return sessionStorage.getItem("dsh-browser.activityOpen") === "1"; }
+				catch { return false; }
+			});
+			const toggleActivity = () => {
+				setActivityOpen((open) => {
+					const next = !open;
+					try { sessionStorage.setItem("dsh-browser.activityOpen", next ? "1" : "0"); }
+					catch { /* private mode */ }
+					return next;
+				});
+			};
 			const remoteImgRef = React.useRef(null);
 			const iframeRef = React.useRef(null);
+			React.useEffect(() => {
+				if (surface === "split") {
+					primaryIframeRef.current = iframeRef;
+					primaryIframeRef.owner = "split";
+					return () => {
+						if (primaryIframeRef.owner === "split" && primaryIframeRef.current === iframeRef) {
+							primaryIframeRef.current = null;
+							primaryIframeRef.owner = "";
+						}
+					};
+				}
+				if (!isPrimary || primaryIframeRef.owner === "split") return undefined;
+				primaryIframeRef.current = iframeRef;
+				primaryIframeRef.owner = "main";
+				return () => {
+					if (primaryIframeRef.owner === "main" && primaryIframeRef.current === iframeRef) {
+						primaryIframeRef.current = null;
+						primaryIframeRef.owner = "";
+					}
+				};
+			}, [surface, isPrimary]);
 			const midRef = React.useRef(null);
 			const histIdxRef = React.useRef(histIdx);
 			const loadGenRef = React.useRef(0);
@@ -1224,8 +1369,9 @@ window.__ModuleLoader__.load({
 			}, [connection]);
 
 			React.useEffect(() => {
-				// Split/hero panes must not clobber the primary Browser tab's URL/history.
-				if (!isPrimary) return;
+				// The split pane is the agent browser. The left tab must not overwrite it.
+				if (surface === "main" && primaryIframeRef.owner === "split") return;
+				if (!isPrimary && surface !== "split") return;
 				viewCache.urlInput = urlInput;
 				viewCache.currentUrl = currentUrl;
 				viewCache.mode = mode;
@@ -1527,7 +1673,10 @@ window.__ModuleLoader__.load({
 				setTreeFilter("");
 				setCurrentUrl(frameUrl);
 				setUrlInput(addressBarValue(requested));
-				if (isPrimary) writePersisted({ urlInput: addressBarValue(requested), currentUrl: frameUrl, mode: "live" });
+				if (isPrimary || surface === "split") {
+					viewCache.currentUrl = frameUrl;
+					if (isPrimary) writePersisted({ urlInput: addressBarValue(requested), currentUrl: frameUrl, mode: "live" });
+				}
 				if (push) pushHistory(requested, histIdxRef.current, setHistory, setHistIdx);
 			}, [connection, conversation, sessionId, engine, isPrimary]);
 
@@ -1606,19 +1755,21 @@ window.__ModuleLoader__.load({
 			}, [engine, blocked, busy, loadLive]);
 
 			React.useEffect(() => {
-				// Only the primary Browser tab consumes open-in-browser events.
-				if (!isPrimary) return undefined;
+				// Agent navigations land in the split. The left Browser tab stays out of the way.
+				if (!isPrimary && surface !== "split") return undefined;
 				const onPending = (url) => {
-					if (url) loadLive(url, { push: true });
+					if (!url) return;
+					if (agentPreferSplit && surface !== "split") return;
+					loadLive(url, { push: true });
 				};
 				pendingOpen.listeners.add(onPending);
-				if (pendingOpen.url) {
+				if (pendingOpen.url && !(agentPreferSplit && surface !== "split")) {
 					const u = pendingOpen.url;
 					pendingOpen.url = null;
 					loadLive(u, { push: true });
 				}
 				return () => pendingOpen.listeners.delete(onPending);
-			}, [isPrimary, loadLive]);
+			}, [isPrimary, surface, loadLive]);
 
 			React.useEffect(() => { ensureStyles(); }, []);
 
@@ -1830,55 +1981,50 @@ window.__ModuleLoader__.load({
 
 			// Agent / RPC bridge: listen for automation actions directed to the current browser iframe
 			React.useEffect(() => {
+				if (!isPrimary && surface !== "split") return undefined;
 				const onAgentAction = (e) => {
-					const { actionId, action, selector, value } = e.detail || {};
+					if (primaryIframeRef.current !== iframeRef) return;
+					const { actionId, action, selector, value, timeoutMs } = e.detail || {};
 					if (!actionId || !action) return;
+					const budget = Math.max(1000, (Number(timeoutMs) || 40000) - 2500);
 
-					if (action === "screenshot") {
-						(async () => {
+					const reply = (detail) => {
+						window.dispatchEvent(new CustomEvent("dsh-browser-action-response-" + actionId, {
+							detail: { actionId, ...detail },
+						}));
+					};
+
+					(async () => {
+						const ready = await waitForAgentFrame(budget);
+						if (!ready.ok) {
+							reply({ ok: false, error: ready.error });
+							return;
+						}
+						if (action === "screenshot") {
 							try {
-								const result = await captureIframeScreenshot(iframeRef.current);
-								window.dispatchEvent(new CustomEvent("dsh-browser-action-response-" + actionId, {
-									detail: { actionId, ...result },
-								}));
+								reply(await captureIframeScreenshot(iframeRef.current));
 							} catch (err) {
-								window.dispatchEvent(new CustomEvent("dsh-browser-action-response-" + actionId, {
-									detail: {
-										actionId,
-										ok: false,
-										error: err?.message || String(err),
-									},
-								}));
+								reply({ ok: false, error: err?.message || String(err) });
 							}
-						})();
-						return;
-					}
-
-					const win = iframeRef.current?.contentWindow;
-					if (!win) {
-						window.dispatchEvent(new CustomEvent("dsh-browser-action-response-" + actionId, {
-							detail: { actionId, ok: false, error: "Browser frame not active or mounted" }
-						}));
-						return;
-					}
-					try {
-						win.postMessage({
-							type: "dsh-browser-dom-action",
-							actionId,
-							action,
-							selector,
-							value,
-						}, "*");
-					} catch (err) {
-						window.dispatchEvent(new CustomEvent("dsh-browser-action-response-" + actionId, {
-							detail: { actionId, ok: false, error: err?.message || String(err) }
-						}));
-					}
+							return;
+						}
+						try {
+							ready.win.postMessage({
+								type: "dsh-browser-dom-action",
+								actionId,
+								action,
+								selector,
+								value,
+							}, "*");
+						} catch (err) {
+							reply({ ok: false, error: err?.message || String(err) });
+						}
+					})();
 				};
 
 				window.addEventListener("dsh-browser-perform-action", onAgentAction);
 				return () => window.removeEventListener("dsh-browser-perform-action", onAgentAction);
-			}, []);
+			}, [isPrimary, surface]);
 
 			React.useEffect(() => {
 				postSelectMode(selectMode);
@@ -2376,22 +2522,36 @@ window.__ModuleLoader__.load({
 											)
 											: React.createElement("div", { className: "db_empty" },
 												busy ? `Loading ${urlInput}…` : "Waiting for remote screencast…"),
-										React.createElement("div", { className: "db_agentActivity", title: "Recent agent browser tools (does not block clicks)" },
-											React.createElement("div", { className: "db_agentActivityHead" }, "Agent browser activity"),
-											agentActivity.length === 0
-												? React.createElement("div", { className: "db_agentActivityEmpty" },
-													"Waiting for browser_* tools… (this is where stuck loops show up)")
-												: agentActivity.slice().reverse().map((e, i) => {
-													const ago = typeof e.agoMs === "number"
-														? (e.agoMs < 5000 ? "now" : `${Math.round(e.agoMs / 1000)}s`)
-														: "";
-													const err = e.error ? ` · ${e.error}` : "";
-													return React.createElement("div", {
-														key: `${e.at}-${i}`,
-														className: "db_agentActivityRow",
-														"data-ok": e.ok ? "true" : "false",
-													}, `${ago} ${e.ok ? "✓" : "✗"} ${e.action}${e.detail ? ` ${e.detail}` : ""}${err}`);
-												}),
+										React.createElement("div", {
+											className: "db_agentActivity" + (activityOpen ? " db_agentActivityOpen" : ""),
+										},
+											React.createElement("button", {
+												type: "button",
+												className: "db_agentActivityHead",
+												onClick: toggleActivity,
+												"aria-expanded": activityOpen ? "true" : "false",
+												title: activityOpen ? "Hide agent browser activity" : "Show agent browser activity",
+											},
+												React.createElement("span", { "aria-hidden": "true" }, activityOpen ? "▾" : "▸"),
+												"Agent browser activity",
+												React.createElement("span", { className: "db_agentActivityCount" }, String(agentActivity.length)),
+											),
+											activityOpen && React.createElement("div", { className: "db_agentActivityBody" },
+												agentActivity.length === 0
+													? React.createElement("div", { className: "db_agentActivityEmpty" },
+														"Waiting for browser_* tools…")
+													: agentActivity.slice().reverse().map((e, i) => {
+														const ago = typeof e.agoMs === "number"
+															? (e.agoMs < 5000 ? "now" : `${Math.round(e.agoMs / 1000)}s`)
+															: "";
+														const err = e.error ? ` · ${e.error}` : "";
+														return React.createElement("div", {
+															key: `${e.at}-${i}`,
+															className: "db_agentActivityRow",
+															"data-ok": e.ok ? "true" : "false",
+														}, `${ago} ${e.ok ? "✓" : "✗"} ${e.action}${e.detail ? ` ${e.detail}` : ""}${err}`);
+													}),
+											),
 										),
 									)
 									: showFrame
@@ -3120,11 +3280,13 @@ window.__ModuleLoader__.load({
 					const value = cmd.value !== undefined ? String(cmd.value) : undefined;
 					const timeoutMs = typeof cmd.timeoutMs === "number"
 						? cmd.timeoutMs
-						: (action === "screenshot" ? 25000 : 10000);
+						: (action === "screenshot" ? 45000 : 40000);
 					const actionId = "act_" + Math.random().toString(36).slice(2, 10);
-					switchToBrowserTab();
-					// Give the BrowserView a moment to mount after tab switch.
-					await sleep(action === "screenshot" ? 280 : 120);
+					revealAgentBrowser();
+					const mountStart = Date.now();
+					while (!primaryIframeRef.current && Date.now() - mountStart < 2500) {
+						await sleep(50);
+					}
 					return new Promise((resolve) => {
 						let timer = null;
 						const onRes = (e) => {
@@ -3138,7 +3300,7 @@ window.__ModuleLoader__.load({
 						}, timeoutMs);
 						window.addEventListener("dsh-browser-action-response-" + actionId, onRes);
 						window.dispatchEvent(new CustomEvent("dsh-browser-perform-action", {
-							detail: { actionId, action, selector, value },
+							detail: { actionId, action, selector, value, timeoutMs },
 						}));
 					});
 				}
@@ -3171,9 +3333,12 @@ window.__ModuleLoader__.load({
 									}
 								}
 								if (!result) {
+									revealAgentBrowser();
 									setPendingUrl(url);
-									switchToBrowserTab();
-									result = { ok: true, url };
+									const ready = await waitForAgentFrame(35000, url);
+									result = ready.ok
+										? { ok: true, url }
+										: { ok: false, error: ready.error };
 								}
 							}
 						} else if (cmd.kind === "action") {

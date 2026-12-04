@@ -26,6 +26,7 @@ let evaluateWindowStart = 0;
 
 /** Last snapshot refs the agent is allowed to click (from browser_snapshot). */
 let lastRefs = /** @type {Set<string>} */ (new Set());
+let lastSnapshotItems = /** @type {Array<{ ref?: string, selector?: string, text?: string }>} */ ([]);
 let lastSnapshotUrl = "";
 let lastSnapshotAt = 0;
 
@@ -117,10 +118,27 @@ function formatCompactSnapshot(snap) {
  */
 function rememberSnapshot(snap) {
 	const items = Array.isArray(snap?.items) ? snap.items : [];
+	lastSnapshotItems = items;
 	lastRefs = new Set(items.map((i) => String(i.ref || "")).filter(Boolean));
 	lastSnapshotUrl = String(snap?.url || "");
 	lastSnapshotAt = Date.now();
 	unknownRefCount = 0; // fresh inventory — reset invent counter only
+}
+
+/**
+ * Turn a snapshot ref into the attribute the page script stamps during snapshot.
+ * Visible labels stay as text so the page can match them without querySelector throwing.
+ * @param {unknown} selector
+ */
+function selectorForAction(selector) {
+	const s = String(selector || "").trim();
+	if (/^e\d+$/i.test(s)) {
+		if (!lastRefs.has(s)) {
+			throw new Error(`unknown ref: ${s}. ${validRefsHint()}`);
+		}
+		return `[data-dsh-ref="${s}"]`;
+	}
+	return s;
 }
 
 function validRefsHint() {
@@ -359,6 +377,7 @@ export {
 	stopError,
 	PAYWALL_RE,
 	rememberSnapshot,
+	selectorForAction,
 	formatCompactSnapshot,
 	getActivity,
 	validRefsHint,
